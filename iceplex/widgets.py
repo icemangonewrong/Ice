@@ -112,9 +112,25 @@ class ImageBox(QWidget):
         self.progress: Optional[float] = None
         self.check = False
         self.highlight = False
-        self.rating: Optional[float] = None   # IMDb score badge
+        self.rating: Optional[float] = None   # IMDb score (the poster badge shows the one picked in Settings)
+        self.ids = None            # (Seerr kind, TMDB id), for Rotten Tomatoes / TMDB poster badges
+        self.plex_scores = None    # scores the Plex item already carries
+        self._watching = None
         self.status: Optional[str] = None     # "lib" (green check: in your library) or "req" (amber clock: requested)
         self.placeholder = "film"
+
+    def watch_ratings(self, key: str):
+        """Repaint when Seerr's scores for this title come in."""
+        if self._watching == key:
+            return
+        from . import ratings
+        if self._watching is None:
+            ratings.store().ready.connect(self._ratings_ready)
+        self._watching = key
+
+    def _ratings_ready(self, key):
+        if key == self._watching:
+            self.update()
 
     def set_url(self, url: Optional[str]):
         if url == self.url:
@@ -179,17 +195,20 @@ class ImageBox(QWidget):
                 c = cr.center()
                 p.drawLine(c.x(), c.y(), c.x(), c.y() - d * .18)
                 p.drawLine(c.x(), c.y(), c.x() + d * .13, c.y() + d * .08)
-        if self.rating is not None:
+        from . import ratings
+        badge = ratings.poster_text(self) if (self.rating is not None or self.ids or self.plex_scores) else None
+        if badge:
+            kind, text = badge
+            bg, fg = ratings.STYLE[kind]
             f = QFont(theme.font(8.5 if self.width() < 170 else 9.5, QFont.Bold))
             p.setFont(f)
             fm = p.fontMetrics()
-            text = f"IMDb  {self.rating:.1f}"
             bw, bh = fm.horizontalAdvance(text) + 12, fm.height() + 4
             br = QRectF(6, 6, bw, bh)
             p.setPen(Qt.NoPen)
-            p.setBrush(QColor("#f5c518"))
+            p.setBrush(QColor(bg))
             p.drawRoundedRect(br, 4, 4)
-            p.setPen(QColor("black"))
+            p.setPen(QColor(fg))
             p.drawText(br, Qt.AlignCenter, text)
         if self.highlight:
             p.setPen(QPen(QColor(theme.ORANGE), 2.5))
@@ -250,6 +269,10 @@ class PosterCard(QWidget):
         self.img.check = item.show_check
         # IMDb score on movies, shows and seasons; not on single episodes.
         self.img.rating = None if item.type == "episode" else item.imdb_rating
+        if item.type in ("movie", "show"):
+            from . import ratings
+            self.img.ids = ratings.ids_of(item)
+            self.img.plex_scores = ratings.plex_scores(item)
         self.img.highlight = current
         lay.addWidget(self.img)
         # Like Plex: under an episode, the show name opens the show (all seasons) and "S2 · E5" opens that

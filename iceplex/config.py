@@ -60,6 +60,8 @@ class Settings:
         "maximized": False,
         "mirrorDevice": "",   # second headphones that also get the sound ("" = off)
         "mirrorDelayMs": 0,
+        "ratingsShown": ["rt", "pop", "imdb", "tmdb"],   # badges on title pages
+        "posterRating": "imdb",                          # the one on posters ("none" = no badge)
         "seerrUrl": "",   # Seerr, for Discover and requesting things not in the library (none until it's set up)
     }
 

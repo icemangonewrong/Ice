@@ -500,6 +500,7 @@ UP_NEXT_SECS = 10
 
 class PlayerPage(QWidget):
     closed = Signal()
+    stopped_at = Signal(str, float)   # item key, how far in (0-1): Continue Watching bars move right away
     toggle_fullscreen = Signal()
     mode_changed = Signal(str)      # "full" or "mini"
     mirror_msg = Signal(str)        # second headphones status (from the copy thread)
@@ -1292,6 +1293,8 @@ class PlayerPage(QWidget):
                 if d and t / d > 0.9:
                     client.mark_watched(item.key); vstore.drop(item.key)
             run_bg(report, lambda _: self.ctx.data_changed.emit())
+            if d:
+                self.stopped_at.emit(item.key, t / d)
         self.closed.emit()
 
     def shutdown(self):

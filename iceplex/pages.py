@@ -772,6 +772,38 @@ class SettingsPage(ScrollPage):
         show_used()
         self.body.addWidget(used)
 
+        self.section("Ratings", "Which scores title pages show (each one opens that site), and which one goes on "
+                                "posters. Rotten Tomatoes and TMDB come from Seerr; IMDb is kept on this PC.")
+        from . import ratings
+        on = ratings.shown()
+        row = QHBoxLayout()
+        row.setSpacing(18)
+        for k in ratings.KINDS:
+            cb = QCheckBox(ratings.NAMES[k])
+            cb.setChecked(k in on)
+
+            def toggled(checked, k=k):
+                cur = ratings.shown()
+                cur = [x for x in ratings.KINDS if (x in cur or x == k) and not (x == k and not checked)]
+                self.ctx.settings["ratingsShown"] = cur
+            cb.toggled.connect(toggled)
+            row.addWidget(cb)
+        row.addStretch()
+        self.body.addLayout(row)
+        prow = QHBoxLayout()
+        prow.addWidget(label("On posters"))
+        prow.addSpacing(12)
+        pick = NoWheelCombo()
+        options = [("none", "Nothing")] + [(k, ratings.NAMES[k]) for k in ratings.KINDS]
+        for k, name in options:
+            pick.addItem(name, k)
+        pick.setCurrentIndex([k for k, _ in options].index(ratings.poster_kind()))
+        pick.setMinimumWidth(240)
+        pick.currentIndexChanged.connect(lambda i: self.ctx.settings.__setitem__("posterRating", pick.itemData(i)))
+        prow.addWidget(pick)
+        prow.addStretch()
+        self.body.addLayout(prow)
+
         self.section("Player")
         tap = QCheckBox("Pause when the video is clicked")
         tap.setChecked(bool(s["tapToPause"]))
@@ -976,7 +1008,7 @@ class DetailBase(ScrollPage):
 
     def header(self, backdrop_path, poster_path, top_line, title, sub_lines, poster=True,
                top_opens: Optional[Item] = None, first_sub_opens: Optional[Item] = None,
-               imdb: Optional[float] = None) -> Backdrop:
+               rate: Optional[Item] = None) -> Backdrop:
         bd = Backdrop(420)
         bd.set_url(self.ctx.client.image_url(backdrop_path, 1920, 1080))
         h = QHBoxLayout(bd)
@@ -999,8 +1031,14 @@ class DetailBase(ScrollPage):
         t = label(title, "H1", wrap=True)
         t.setMaximumWidth(900)
         col.addWidget(t)
-        if imdb is not None:
-            col.addWidget(imdb_badge(imdb), 0, Qt.AlignLeft)
+        if rate is not None:
+            from . import ratings
+            if rate.type == "episode":   # an episode has its own IMDb score; the rest are the show's
+                row = ratings.RatingRow(None, None, rate.imdb_id, title=rate.title)
+            else:
+                k, tid = ratings.ids_of(rate)
+                row = ratings.RatingRow(k, tid, rate.imdb_id, ratings.plex_scores(rate), title=rate.title)
+            col.addWidget(row)
         for i, s in enumerate(sub_lines):
             if s:
                 if i == 0 and first_sub_opens:
@@ -1146,10 +1184,10 @@ class PlayableDetailPage(DetailBase):
             self.add(self.header(d.get("art") or d.get("grandparentArt") or d.get("thumb"),
                                  d.get("grandparentThumb"), d.get("grandparentTitle"), d.title, sub, poster=True,
                                  top_opens=d.show_item(), first_sub_opens=d.season_item() if sub[0] else None,
-                                 imdb=d.imdb_rating))
+                                 rate=d))
         else:
             self.add(self.header(d.get("art"), d.get("thumb"), d.get("tagline") or "", d.title,
-                                 [meta_line(d), genres], imdb=d.imdb_rating))
+                                 [meta_line(d), genres], rate=d))
 
         # Play buttons + progress
         row = QHBoxLayout()
@@ -1245,7 +1283,7 @@ class ShowDetailPage(DetailBase):
         sb = self.verticalScrollBar().value()
         self.clear()
         self.add(self.header(d.get("art"), d.get("thumb"), d.get("studio") or "", d.title,
-                             [meta_line(d, len(seasons)), "  ·  ".join(d.tags("Genre")[:4])], imdb=d.imdb_rating))
+                             [meta_line(d, len(seasons)), "  ·  ".join(d.tags("Genre")[:4])], rate=d))
         # Release schedule (from Seerr): when the next episode comes out.
         self.next_air = label("", "Accent")
         self.next_air.setFont(theme.font(11, QFont.DemiBold))
@@ -1282,6 +1320,9 @@ class ShowDetailPage(DetailBase):
                                subtitle=f"{n} episodes" if n else "",
                                image_path=s.get("thumb") or d.get("thumb"))
                 c.img.rating = d.imdb_rating   # seasons have no score of their own: show the show's
+                from . import ratings
+                c.img.ids = ratings.ids_of(d)
+                c.img.plex_scores = ratings.plex_scores(d)
                 c.clicked.connect(self.ctx.open)
                 cards.append(c)
             self.add(CardRow("Seasons", cards))

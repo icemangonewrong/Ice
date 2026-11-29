@@ -27,6 +27,8 @@ class Context(QObject):
         super().__init__()
         self.window = window
         self.settings = Settings()
+        from . import ratings
+        ratings.setup(self)
         from . import vstore
         vstore.set_limit(self.settings["videoStoreGB"] or 0)
         self.client = PlexClient(self.settings["clientIdentifier"])
@@ -214,6 +216,7 @@ class MainWindow(QMainWindow):
         self.main_layout = h
         self.player = PlayerPage(self.ctx, self.root_box)
         self.player.closed.connect(self._player_closed)
+        self.player.stopped_at.connect(self._progress_moved)
         self.player.toggle_fullscreen.connect(self.toggle_fullscreen)
         self.player.mode_changed.connect(self._player_mode)
         self.player.hide()
@@ -376,6 +379,16 @@ class MainWindow(QMainWindow):
             if page is not None:
                 page.setFocus()
         self._place_player()
+
+    def _progress_moved(self, key: str, frac: float):
+        """Move that title's progress bar on every page now, then ask Plex again a few seconds later (Plex can
+        take a moment before Continue Watching has the new spot)."""
+        from .widgets import PosterCard
+        for card in self.findChildren(PosterCard):
+            if getattr(card, "item", None) is not None and card.item.key == key:
+                card.img.progress = None if frac < 0.01 or frac > 0.9 else frac
+                card.img.update()
+        QTimer.singleShot(4000, self._data_changed)
 
     def _player_closed(self):
         if self._fs_by_player and self.isFullScreen():

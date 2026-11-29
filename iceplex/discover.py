@@ -18,7 +18,7 @@ from PySide6.QtGui import QDesktopServices, QFont
 from PySide6.QtWidgets import (QCheckBox, QFrame, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QVBoxLayout,
                                QWidget)
 
-from . import imdb, theme
+from . import imdb, ratings, theme
 from .config import cache_dir
 from .pages import NoWheelCombo, button, imdb_badge, loading_widget, message_widget, primary
 from .plex import Item
@@ -252,6 +252,7 @@ class SeerrCard(QWidget):
     def _apply(self):
         e = extras().get(self.r) or {}
         self.img.rating = imdb.rating(e.get("imdb_id"))
+        self.img.ids = (self.r.get("kind"), self.r.get("id"))
         bits = [self.r.get("year") or "", e.get("cert") or kind_word(self.r["kind"])]
         if self.r.get("character") or self.r.get("job"):
             bits = [self.r.get("character") or self.r.get("job")]
@@ -303,9 +304,22 @@ class SeerrCard(QWidget):
             self.clicked.emit(self.r)
 
 
+def request_pill() -> QPushButton:
+    """Small Request button that sits beside a title."""
+    b = QPushButton("＋  Request")
+    b.setCursor(Qt.PointingHandCursor)
+    b.setFont(theme.font(9.5, QFont.Bold))
+    b.setStyleSheet(f"QPushButton {{ background: {theme.ORANGE}; color: {theme.on_accent_text()}; border: none;"
+                    f" border-radius: 13px; padding: 4px 14px; }}"
+                    f"QPushButton:disabled {{ background: {theme.CARD}; color: {theme.MUTED}; }}")
+    return b
+
+
 class CastCard(QFrame):
     """Actor card: photo on top, name and role below (opens their page)."""
     clicked = Signal()
+
+    imdb = Signal()
 
     def __init__(self, name: str, role: str, photo: Optional[str], width: int = 132):
         super().__init__()
@@ -335,13 +349,27 @@ class CastCard(QFrame):
             r.setText(r.fontMetrics().elidedText(role, Qt.ElideRight, width - 20))
             v.addWidget(r)
         v.addStretch()
+        self.imdb_link = QLabel("IMDb")
+        self.imdb_link.setFont(theme.font(8, QFont.Bold))
+        self.imdb_link.setStyleSheet("background: #f5c518; color: black; border-radius: 3px; padding: 1px 5px;")
+        self.imdb_link.setCursor(Qt.PointingHandCursor)
+        self.imdb_link.setToolTip("Open on IMDb")
+        lv = QHBoxLayout()
+        lv.setContentsMargins(9, 0, 9, 0)
+        lv.addWidget(self.imdb_link)
+        lv.addStretch()
+        v.addLayout(lv)
+        self.setFixedHeight(int(width * 1.2) + 94)
 
     def mousePressEvent(self, e):
         e.accept()
 
     def mouseReleaseEvent(self, e):
         if e.button() == Qt.LeftButton and self.rect().contains(e.position().toPoint()):
-            self.clicked.emit()
+            if self.imdb_link.geometry().adjusted(-6, -6, 6, 6).contains(e.position().toPoint()):
+                self.imdb.emit()
+            else:
+                self.clicked.emit()
 
 
 class Tile(QFrame):
@@ -405,6 +433,7 @@ def cast_row(ctx, people: list[dict], title: str = "Cast") -> Optional[QWidget]:
     for p in people:
         c = CastCard(p["name"], p.get("role") or "", p.get("photo"))
         c.clicked.connect(lambda p=p: open_person(ctx, p.get("id"), p["name"]))
+        c.imdb.connect(lambda p=p: ratings.open_person_imdb(ctx, p.get("id"), p["name"]))
         cards.append(c)
     return CardRow(title, cards)
 
@@ -871,7 +900,12 @@ class TitlePage(ScrollPage):
 
         def fetch():
             info = sr.title(kind, tid)
-            scores = sr.scores(kind, tid)
+            from . import ratings
+            try:
+                ratings.store().fetch_now(sr, kind, tid)
+            except Exception:  # noqa: BLE001
+                pass
+            scores = {}
             try:
                 recs = sr.recommendations(kind, tid)
             except Exception:  # noqa: BLE001
@@ -907,7 +941,13 @@ class TitlePage(ScrollPage):
         col.addWidget(label(info.get("tagline") or kind_word(info["kind"]).upper(), "Accent"))
         t = label(info.get("title") or r.get("title") or "", "H1", wrap=True)
         t.setMaximumWidth(900)
-        col.addWidget(t)
+        # Title with a small Request button beside it (it used to be a big one under the header)
+        trow = QHBoxLayout()
+        trow.setSpacing(14)
+        trow.addWidget(t, 0, Qt.AlignVCenter)
+        self.req_slot = trow
+        trow.addStretch()
+        col.addLayout(trow)
         bits = [info.get("year")]
         if info["kind"] == "movie" and info.get("runtime"):
             m = int(info["runtime"])
@@ -919,15 +959,10 @@ class TitlePage(ScrollPage):
         col.addWidget(label("  ·  ".join(b for b in bits if b), "Muted"))
         badges = QHBoxLayout()
         badges.setSpacing(8)
-        if info.get("cert"):
-            badges.addWidget(outline_badge(info["cert"]))
-        score = imdb.rating(info.get("imdb_id")) or scores.get("imdb")
-        if score:
-            badges.addWidget(imdb_badge(score))
-        if scores.get("rt") is not None:
-            badges.addWidget(dark_badge(f"Rotten Tomatoes  {scores['rt']}%"))
-        if info.get("vote"):
-            badges.addWidget(dark_badge(f"TMDB  {float(info['vote']):.1f}"))
+        from . import ratings
+        extra = [outline_badge(info["cert"])] if info.get("cert") else []
+        badges.addWidget(ratings.RatingRow(info["kind"], info.get("id") or r["id"], info.get("imdb_id"),
+                                           title=info.get("title") or "", extra=extra))
         badges.addStretch()
         col.addLayout(badges)
         h.addLayout(col, 1)
@@ -961,15 +996,15 @@ class TitlePage(ScrollPage):
             if st in (PENDING, PROCESSING):
                 row.addWidget(label("✓  Requested", "Accent"))
             elif st != AVAILABLE:
-                self.req_btn = primary("＋   Request")
+                self.req_btn = request_pill()
                 self.req_btn.clicked.connect(lambda: self._request(None))
-                row.addWidget(self.req_btn)
+                self.req_slot.insertWidget(1, self.req_btn, 0, Qt.AlignVCenter)
         else:
             open_seasons = [s for s in info.get("seasons", []) if s["status"] not in (AVAILABLE, PENDING, PROCESSING)]
             if open_seasons:
-                self.req_btn = primary("＋   Request")
+                self.req_btn = request_pill()
                 self.req_btn.clicked.connect(lambda: self._request([n for n, c in self.seasons if c.isChecked()]))
-                row.addWidget(self.req_btn)
+                self.req_slot.insertWidget(1, self.req_btn, 0, Qt.AlignVCenter)
             elif info.get("seasons"):
                 row.addWidget(label("✓  Every season is in your library or requested", "Accent"))
         if info.get("trailer"):
@@ -1160,7 +1195,7 @@ class TitlePage(ScrollPage):
 
         def failed(e):
             btn.setEnabled(True)
-            btn.setText("＋   Request")
+            btn.setText("＋  Request")
             self.req_note.setText(f"Couldn't request: {e}")
 
         run_bg(lambda: sr.request(info["kind"], info["id"], seasons), done, failed)
