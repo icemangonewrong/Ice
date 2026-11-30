@@ -529,6 +529,88 @@ UP_NEXT_SECS = 10
 
 _DEVICE_POOL = ThreadPoolExecutor(1)   # one thread for sound-device lookups (keeps its COM setup)
 
+# --- TEST: Python memory cleanup (garbage collection) pauses everything, the video drawing included ---------------
+import gc as _gc
+import sys as _sys
+import threading as _threading
+import traceback as _traceback
+
+GC_STATS = {"t0": 0.0, "max": 0.0, "n": 0, "full": 0}
+
+
+def _gc_timer(phase, info):
+    if phase == "start":
+        GC_STATS["t0"] = time.perf_counter()
+        return
+    ms = (time.perf_counter() - GC_STATS["t0"]) * 1000
+    GC_STATS["n"] += 1
+    GC_STATS["max"] = max(GC_STATS["max"], ms)
+    if info.get("generation") == 2:
+        GC_STATS["full"] += 1
+    if ms >= 50:
+        log.warn(f"memory cleanup (generation {info.get('generation')}) paused everything for {ms:.0f} ms")
+
+
+_gc.callbacks.append(_gc_timer)
+
+
+def set_gc_tuned(on: bool):
+    """On: clean up once now, then set everything that exists aside (gc.freeze) so later cleanups only look at new
+    objects and stay short; fewer small cleanups too. Off: Python's normal behaviour (build 52)."""
+    if on:
+        _gc.collect()
+        _gc.freeze()
+        _gc.set_threshold(10000, 50, 100)
+    else:
+        _gc.unfreeze()
+        _gc.set_threshold(700, 10, 10)
+
+
+class _StallSampler:
+    """Looks at the window's thread from the side: if it hasn't come back for 120 ms, logs what it's doing."""
+
+    def __init__(self):
+        self.main_id = _threading.main_thread().ident
+        self.beat = time.perf_counter()
+        self.active = False
+        self._reported = False
+        _threading.Thread(target=self._run, daemon=True, name="stall-sampler").start()
+
+    def _run(self):
+        while True:
+            time.sleep(0.02)
+            if not self.active:
+                continue
+            busy = time.perf_counter() - self.beat
+            if busy < 0.12:
+                self._reported = False
+                continue
+            if self._reported:
+                continue
+            self._reported = True
+            fr = _sys._current_frames().get(self.main_id)
+            where = " > ".join(f"{f.name}:{f.lineno}" for f in _traceback.extract_stack(fr)[-6:]) if fr else "?"
+            log.warn(f"window busy {busy * 1000:.0f} ms+ in {where}")
+
+
+_SAMPLER = None
+
+SWITCH_KEYS = ("videoSync", "reportSwap", "blockForTarget", "btBuffer", "gcTuned")
+_B52 = {"videoSync": "audio", "reportSwap": False, "blockForTarget": True, "btBuffer": False, "gcTuned": False}
+# The automatic test: each step adds one change to the one before it (except the first two), so the log shows
+# what each change did. Simpler steps win ties.
+TEST_STEPS = [
+    ("Build 52 (as it was)", dict(_B52)),
+    ("No waiting on the window", dict(_B52, blockForTarget=False)),
+    ("+ Bluetooth sound buffer", dict(_B52, blockForTarget=False, btBuffer=True)),
+    ("+ short memory cleanups", dict(_B52, blockForTarget=False, btBuffer=True, gcTuned=True)),
+    ("+ report shown frames", dict(_B52, blockForTarget=False, btBuffer=True, gcTuned=True, reportSwap=True)),
+    ("+ screen-timed video", dict(_B52, blockForTarget=False, btBuffer=True, gcTuned=True, reportSwap=True,
+                                  videoSync="display-resample")),
+]
+TEST_SETTLE = 6      # seconds of playing before each step is measured (settings settle in)
+TEST_MEASURE = 40    # seconds measured per step
+
 
 class PlayerPage(QWidget):
     device_found = Signal(str, float)   # sound device name, ms the lookup took (comes from a worker thread)
@@ -636,6 +718,15 @@ class PlayerPage(QWidget):
         rh = QHBoxLayout(self.right)
         rh.setContentsMargins(0, 0, 0, 0)
         rh.setSpacing(6)
+        self.test_btn = QToolButton()
+        self.test_btn.setText("Test")
+        self.test_btn.setCursor(Qt.PointingHandCursor)
+        self.test_btn.setFocusPolicy(Qt.NoFocus)
+        self.test_btn.setToolTip("Smoothness test (T): tries 6 playback settings for about 45 s each and keeps the best")
+        self.test_btn.setStyleSheet("QToolButton { color: white; font-weight: 600; border: 1px solid rgba(255,255,255,0.5);"
+                                    " border-radius: 12px; padding: 4px 12px; }"
+                                    "QToolButton:hover { background: rgba(255,255,255,0.14); }")
+        self.test_btn.clicked.connect(self.start_smooth_test)
         self.tracks_btn = tool("tracks", 24, "Audio language & subtitles")
         self.tracks_btn.clicked.connect(self._show_tracks)
         self.delay_btn = tool("audiodelay", 24, "Audio delay (for Bluetooth lag)")
@@ -654,7 +745,7 @@ class PlayerPage(QWidget):
         self.expand_btn = tool("up", 26, "Open player")
         self.expand_btn.clicked.connect(self.expand)
         self.expand_btn.hide()
-        for w in (self.tracks_btn, self.delay_btn, self.mute_btn, self.vol, self.fs_btn, self.expand_btn):
+        for w in (self.test_btn, self.tracks_btn, self.delay_btn, self.mute_btn, self.vol, self.fs_btn, self.expand_btn):
             rh.addWidget(w)
 
         self.scrub = ScrubBar(self)
@@ -874,7 +965,7 @@ class PlayerPage(QWidget):
         self.mode = mode
         mini = mode == "mini"
         self.hide_timer.stop()
-        for w in (self.tracks_btn, self.delay_btn, self.fs_btn, self.x_btn):
+        for w in (self.test_btn, self.tracks_btn, self.delay_btn, self.fs_btn, self.x_btn):
             w.setVisible(not mini)
         for w in (self.stop_wrap, self.expand_btn):
             w.setVisible(mini)
@@ -1189,18 +1280,7 @@ class PlayerPage(QWidget):
         opts["sid"] = self._reopen_sid()
         log.info(f"open {'local preload' if p and url == prefetch.url_for(p) else 'relay' if url.startswith('http://127.') else 'server'} at {time_str(at)}")
         # TEST switches (Settings → AirPods playback test), read each time a video opens.
-        self.video.report_swap = bool(self.ctx.settings["reportSwap"])
-        self.video.block_target = bool(self.ctx.settings["blockForTarget"])
-        if self.audio_device:
-            self._apply_audio_buffer(self.audio_device)
-        try:
-            m["video-sync"] = self.ctx.settings["videoSync"] or "audio"
-        except Exception as e:  # noqa: BLE001
-            log.warn(f"video-sync {self.ctx.settings['videoSync']} not accepted: {e}")
-        log.info(f"TEST switches: video-sync {self.ctx.settings['videoSync']} · report swaps "
-                 f"{'on' if self.video.report_swap else 'off'} · wait for frame time "
-                 f"{'on' if self.video.block_target else 'off'} · Bluetooth buffer "
-                 f"{'0.6 s' if self.ctx.settings['btBuffer'] else 'off'} · sound {self.audio_device or '?'}")
+        self._apply_switches({k: self.ctx.settings[k] for k in SWITCH_KEYS}, reload_audio=False)
         keep_paused = direct and bool(getattr(self, "user_paused", False))
         m.loadfile(url, **opts)
         if keep_paused:
@@ -1567,8 +1647,9 @@ class PlayerPage(QWidget):
         n = (name or "").lower()
         return any(w in n for w in cls.BT_WORDS) or n.endswith(" stereo)")
 
-    def _apply_audio_buffer(self, name: str):
-        want = 0.6 if self._is_bluetooth(name) and self.ctx.settings["btBuffer"] else 0.2
+    def _apply_audio_buffer(self, name: str, bt=None):
+        bt = self.ctx.settings["btBuffer"] if bt is None else bt
+        want = 0.6 if self._is_bluetooth(name) and bt else 0.2
         if abs(getattr(self, "_audio_buffer", 0.2) - want) < 0.01:
             return
         self._audio_buffer = want
@@ -1594,13 +1675,161 @@ class PlayerPage(QWidget):
             self.device_found.emit(name, (time.perf_counter() - t0) * 1000)
         _DEVICE_POOL.submit(job)
 
+    def _apply_switches(self, sw: dict, reload_audio: bool = True):
+        """Puts the test switches into effect now (they also stay saved for the next video)."""
+        m = self.video.mpv
+        self.video.report_swap = bool(sw["reportSwap"])
+        self.video.block_target = bool(sw["blockForTarget"])
+        sync = sw["videoSync"] or "audio"
+        try:
+            if sync == "display-resample":
+                # mpv can't see the screen's refresh through this window, so tell it (otherwise display
+                # sync never actually turns on: the log showed "display sync active False").
+                scr = self.screen() or QApplication.primaryScreen()
+                hz = scr.refreshRate() if scr else 60.0
+                for opt in ("display-fps-override", "override-display-fps"):
+                    try:
+                        m[opt] = hz
+                        break
+                    except Exception:  # noqa: BLE001
+                        continue
+            m["video-sync"] = sync
+        except Exception as e:  # noqa: BLE001
+            log.warn(f"video-sync {sync} not accepted: {e}")
+        if bool(sw["gcTuned"]) != getattr(self, "_gc_on", False):
+            set_gc_tuned(bool(sw["gcTuned"]))
+            self._gc_on = bool(sw["gcTuned"])
+        if self.audio_device:
+            self._apply_audio_buffer(self.audio_device, bt=bool(sw["btBuffer"]))
+        log.info(f"TEST switches: video-sync {sync} · report swaps {'on' if sw['reportSwap'] else 'off'} · "
+                 f"wait for frame time {'on' if sw['blockForTarget'] else 'off'} · Bluetooth buffer "
+                 f"{'0.6 s' if sw['btBuffer'] else 'off'} · memory cleanup {'tuned' if sw['gcTuned'] else 'normal'} · "
+                 f"sound {self.audio_device or '?'}")
+
+    # --- Automatic smoothness test --------------------------------------------------------------------------
+    def start_smooth_test(self):
+        if not self.active or not self.item:
+            self._toast("Start a video first, then press Test")
+            return
+        if getattr(self, "_test", None):
+            self._stop_smooth_test("Test stopped")
+            return
+        self._test = {"i": -1, "results": [], "saved": {k: self.ctx.settings[k] for k in SWITCH_KEYS}}
+        log.info(f"=== SMOOTHNESS TEST start: {self.item.display_title} at {time_str(self.cur)} · "
+                 f"sound {self.audio_device} · {self._frames_line()}")
+        self._next_test_step()
+
+    def _test_counts(self) -> dict:
+        g = self._prop
+        return {"dropped": int(g("frame-drop-count") or 0), "delayed": int(g("vo-delayed-frame-count") or 0),
+                "underruns": MpvWidget.underruns, "stalls": self._t_stalls, "big": self._t_big}
+
+    def _next_test_step(self):
+        t = self._test
+        t["i"] += 1
+        if t["i"] >= len(TEST_STEPS):
+            self._finish_smooth_test()
+            return
+        name, sw = TEST_STEPS[t["i"]]
+        self._apply_switches(sw)
+        t.update(settle=TEST_SETTLE, left=TEST_MEASURE, start=None)
+        self._t_stalls = self._t_big = 0
+        log.info(f"--- test step {t['i'] + 1}/{len(TEST_STEPS)}: {name}")
+        self._test_label(f"Smoothness test {t['i'] + 1} of {len(TEST_STEPS)}: {name}  ·  keep watching")
+        if not hasattr(self, "test_timer"):
+            self.test_timer = QTimer(self)
+            self.test_timer.setInterval(1000)
+            self.test_timer.timeout.connect(self._test_tick)
+        self.test_timer.start()
+
+    def _test_tick(self):
+        t = getattr(self, "_test", None)
+        if not t:
+            return
+        if not self.active:
+            self._stop_smooth_test(None)
+            return
+        if self._prop("pause") or self._prop("paused-for-cache") or self._prop("seeking"):
+            return          # only time spent playing counts
+        name = TEST_STEPS[t["i"]][0]
+        if t["settle"] > 0:
+            t["settle"] -= 1
+            if t["settle"] == 0:
+                t["start"] = self._test_counts()
+            return
+        t["left"] -= 1
+        self._test_label(f"Smoothness test {t['i'] + 1} of {len(TEST_STEPS)}: {name}  ·  "
+                         f"{t['left']} s  ·  keep watching (Shift+T stops)")
+        if t["left"] <= 0:
+            end = self._test_counts()
+            d = {k: end[k] - t["start"][k] for k in end}
+            score = d["dropped"] + d["delayed"] + 3 * d["underruns"] + 2 * d["big"]
+            t["results"].append((name, TEST_STEPS[t["i"]][1], d, score))
+            log.info(f"--- test step {t['i'] + 1} result ({name}): {d['dropped']} dropped · {d['delayed']} late · "
+                     f"{d['underruns']} sound underruns · {d['stalls']} window stalls >30 ms ({d['big']} over 100 ms) "
+                     f"in {TEST_MEASURE} s → score {score} (lower is smoother)")
+            self.test_timer.stop()
+            self._next_test_step()
+
+    def _finish_smooth_test(self):
+        t = self._test
+        best = min(range(len(t["results"])), key=lambda i: (t["results"][i][3], i))
+        name, sw, d, score = t["results"][best]
+        for k, v in sw.items():
+            self.ctx.settings[k] = v
+        self._apply_switches(sw)
+        lines = [f"{'→ ' if i == best else '   '}{n}: {r['dropped']} dropped, {r['delayed']} late, "
+                 f"{r['underruns']} sound gaps, {r['big']} freezes"
+                 for i, (n, _, r, _) in enumerate(t["results"])]
+        log.info("=== SMOOTHNESS TEST done. Kept: " + name + "\n" + "\n".join(lines))
+        self._test = None
+        self._test_label("Smoothness test done — kept the smoothest:  " + name + "\n\n" + "\n".join(lines)
+                         + "\n\nSaved for every video. Send me the log (it has all the numbers).", ms=25000)
+
+    def _stop_smooth_test(self, msg):
+        t = self._test
+        self._test = None
+        if hasattr(self, "test_timer"):
+            self.test_timer.stop()
+        self._apply_switches(t["saved"])
+        log.info("=== SMOOTHNESS TEST stopped; settings put back")
+        self._test_label(msg or "", ms=3000 if msg else 1)
+
+    def _test_label(self, text: str, ms: int = 0):
+        if not hasattr(self, "test_box"):
+            self.test_box = QLabel(self)
+            self.test_box.setWordWrap(True)
+            self.test_box.setStyleSheet("background: rgba(16,16,20,0.88); color: white; border-radius: 10px;"
+                                        " padding: 10px 14px; font-size: 13px;")
+            self.test_box_timer = QTimer(self)
+            self.test_box_timer.setSingleShot(True)
+            self.test_box_timer.timeout.connect(self.test_box.hide)
+        self.test_box.setText(text)
+        self.test_box.setMaximumWidth(min(640, self.width() - 40))
+        self.test_box.adjustSize()
+        self.test_box.move((self.width() - self.test_box.width()) // 2, 70)
+        self.test_box.show()
+        self.test_box.raise_()
+        if ms:
+            self.test_box_timer.start(ms)
+        else:
+            self.test_box_timer.stop()
+
     def _stall_check(self):
         now = time.perf_counter()
+        global _SAMPLER
+        if _SAMPLER is None:
+            _SAMPLER = _StallSampler()
+        _SAMPLER.beat = now
+        _SAMPLER.active = self.active
         last, self._stall_last = self._stall_last, now
         if last is None or not self.active:
             return
         late = (now - last) * 1000 - 50
         if late > 30:
+            self._t_stalls = getattr(self, "_t_stalls", 0) + 1
+            if late >= 100:
+                self._t_big = getattr(self, "_t_big", 0) + 1
             self._stalls += 1
             self._stall_ms_max = max(self._stall_ms_max, late)
             if late >= 100:
@@ -1964,9 +2193,12 @@ class PlayerPage(QWidget):
                 f"({self._dev_ms_n}) · loaded ahead {self.buffered:.0f}s · report swaps "
                 f"{'on' if v.report_swap else 'off'} ({v.swaps}) · wait for frame time {'on' if v.block_target else 'off'} · "
                 f"slowest render {v.render_ms_max:.0f} ms · window stalls >30ms {stalls} (worst {stall_max:.0f} ms) · "
+                f"memory cleanups {GC_STATS['n']} ({GC_STATS['full']} full), slowest {GC_STATS['max']:.0f} ms "
+                f"({'tuned' if self.ctx.settings['gcTuned'] else 'normal'}) · "
                 f"{'paused' if g('pause') else 'playing'}"
                 + ("  ←" if d['frame-drop-count'] or d['vo-delayed-frame-count'] or d['underruns'] else ""))
             v.render_ms_max = 0.0
+            GC_STATS.update(max=0.0, n=0, full=0)
             self._stalls, self._stall_ms_max = 0, 0.0
             self._dev_ms_max = 0.0
             self._dev_ms_n = 0
@@ -2472,6 +2704,12 @@ class PlayerPage(QWidget):
             self.zoom(-1)
         elif k == Qt.Key_0:
             self.zoom(0)
+        elif k == Qt.Key_T:
+            if shift:
+                if getattr(self, "_test", None):
+                    self._stop_smooth_test("Test stopped — settings put back")
+            else:
+                self.start_smooth_test()
         elif k == Qt.Key_I:
             self.stats.setVisible(not self.stats.isVisible())
             if self.stats.isVisible():
