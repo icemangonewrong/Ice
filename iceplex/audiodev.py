@@ -45,18 +45,18 @@ if sys.platform == "win32":
             vtbl = ctypes.cast(ctypes.cast(obj, POINTER(c_void_p))[0], POINTER(c_void_p))
             ctypes.WINFUNCTYPE(c_uint, c_void_p)(vtbl[2])(obj)
 
-    _com_ready = False
+    import threading
+    _com = threading.local()   # COM has to be set up once per thread (the check now runs off the video thread)
 
     def default_output_name() -> str:
-        global _com_ready
         enum = dev = store = None
         try:
-            if not _com_ready:
+            if not getattr(_com, "ready", False):
                 try:
                     ctypes.windll.ole32.CoInitializeEx(None, 2)  # already initialized by Qt is fine
                 except OSError:
                     pass
-                _com_ready = True
+                _com.ready = True
             enum = c_void_p()
             ctypes.oledll.ole32.CoCreateInstance(byref(GUID(CLSID_MMDeviceEnumerator)), None, 0x17,
                                                  byref(GUID(IID_IMMDeviceEnumerator)), byref(enum))

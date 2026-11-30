@@ -804,6 +804,44 @@ class SettingsPage(ScrollPage):
         prow.addStretch()
         self.body.addLayout(prow)
 
+        self.section("AirPods playback test", "Test switches, one at a time. Each takes effect the next time you "
+                     "start a video. Every 5 seconds the log records frame drops, A/V drift and sound underruns, so "
+                     "send the log after watching the same scene with each setting.")
+        st = self.ctx.settings
+        sync_row = QHBoxLayout()
+        sync_row.addWidget(label("Video timing"))
+        sync_row.addSpacing(12)
+        sync = NoWheelCombo()
+        for k, name in (("audio", "Audio clock (build 52)"), ("display-resample", "Screen refresh (display-resample)")):
+            sync.addItem(name, k)
+        sync.setCurrentIndex(0 if st["videoSync"] != "display-resample" else 1)
+        sync.setMinimumWidth(280)
+        sync.currentIndexChanged.connect(lambda i: st.__setitem__("videoSync", sync.itemData(i)))
+        sync_row.addWidget(sync)
+        sync_row.addStretch()
+        self.body.addLayout(sync_row)
+        tests = []
+        for key, text in (("reportSwap", "Report shown frames to the player (build 52: off)"),
+                          ("blockForTarget", "Player waits for each frame's time on the window thread (build 52: on)"),
+                          ("btBuffer", "0.6 s sound buffer for Bluetooth headphones (build 52: off)")):
+            cb = QCheckBox(text)
+            cb.setChecked(bool(st[key]))
+            cb.toggled.connect(lambda on, key=key: st.__setitem__(key, on))
+            self.body.addWidget(cb)
+            tests.append((key, cb))
+        reset = QPushButton("Back to build 52 settings")
+        reset.setCursor(Qt.PointingHandCursor)
+
+        def to_baseline():
+            sync.setCurrentIndex(0)
+            for key, cb in tests:
+                cb.setChecked(key == "blockForTarget")
+        reset.clicked.connect(to_baseline)
+        rrow = QHBoxLayout()
+        rrow.addWidget(reset)
+        rrow.addStretch()
+        self.body.addLayout(rrow)
+
         self.section("Player")
         tap = QCheckBox("Pause when the video is clicked")
         tap.setChecked(bool(s["tapToPause"]))

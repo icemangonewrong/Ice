@@ -12,6 +12,7 @@ import os
 import shutil
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
 
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, QSize, Qt, QTimer, Signal
@@ -79,9 +80,14 @@ class MpvWidget(QOpenGLWidget):
         self.mpv.register_event_callback(self._on_event)
         self.setMouseTracking(True)
 
+    underruns = 0   # "Audio device underrun" warnings from mpv (counted for the test log)
+
     @staticmethod
     def _mpv_log(level, component, message):
-        log.info(f"mpv [{level}] {component}: {str(message).strip()}")
+        msg = str(message).strip()
+        if "underrun" in msg.lower():
+            MpvWidget.underruns += 1
+        log.info(f"mpv [{level}] {component}: {msg}")
 
     @staticmethod
     def _get_proc(_ctx, name):
@@ -116,13 +122,36 @@ class MpvWidget(QOpenGLWidget):
                 pass
         self.ctx = mpv.MpvRenderContext(self.mpv, "opengl", opengl_init_params={"get_proc_address": self._proc})
         self.ctx.update_cb = self.frame_ready.emit
+        # TEST: tell mpv each time a drawn frame actually reached the screen, so its frame timing is measured
+        # instead of guessed (Settings → Player → "Report shown frames").
+        self.report_swap = False
+        self.block_target = True
+        self.swaps = 0
+        self.render_ms_max = 0.0   # slowest render call since the last status line
+        self.frameSwapped.connect(self._swapped)
+
+    def _swapped(self):
+        if self.report_swap and self.ctx is not None:
+            try:
+                self.ctx.report_swap()
+                self.swaps += 1
+            except Exception as e:  # noqa: BLE001
+                log.warn(f"report_swap unavailable ({e}); turning it off")
+                self.report_swap = False
 
     def paintGL(self):
         if not self.ctx:
             return
         r = self.devicePixelRatioF()
-        self.ctx.render(flip_y=True, opengl_fbo={"w": int(self.width() * r), "h": int(self.height() * r),
-                                                 "fbo": self.defaultFramebufferObject()})
+        t0 = time.perf_counter()
+        # block_for_target_time: whether mpv waits here (on the thread that runs the whole window) until the
+        # frame is due. mpv's default and build 52 = wait; the test switch turns it off.
+        self.ctx.render(flip_y=True, block_for_target_time=self.block_target,
+                        opengl_fbo={"w": int(self.width() * r), "h": int(self.height() * r),
+                                    "fbo": self.defaultFramebufferObject()})
+        ms = (time.perf_counter() - t0) * 1000
+        if ms > self.render_ms_max:
+            self.render_ms_max = ms
 
     def shutdown(self):
         try:
@@ -498,7 +527,11 @@ MINI_H = 100            # height of the mini player along the bottom of the app
 UP_NEXT_SECS = 10
 
 
+_DEVICE_POOL = ThreadPoolExecutor(1)   # one thread for sound-device lookups (keeps its COM setup)
+
+
 class PlayerPage(QWidget):
+    device_found = Signal(str, float)   # sound device name, ms the lookup took (comes from a worker thread)
     closed = Signal()
     stopped_at = Signal(str, float)   # item key, how far in (0-1): Continue Watching bars move right away
     toggle_fullscreen = Signal()
@@ -682,6 +715,19 @@ class PlayerPage(QWidget):
         self.device_timer = QTimer(self)
         self.device_timer.setInterval(3000)
         self.device_timer.timeout.connect(self._check_audio_device)
+        self.device_found.connect(self._device_found)
+        # TEST: window-thread stall watcher. A 50 ms timer; if it fires >30 ms late, the thread that draws the
+        # video was busy that long. Counted per 5 s (logged individually only when ≥100 ms).
+        self._stalls, self._stall_ms_max = 0, 0.0
+        self._stall_last = None
+        self.stall_timer = QTimer(self)
+        self.stall_timer.setTimerType(Qt.PreciseTimer)
+        self.stall_timer.setInterval(50)
+        self.stall_timer.timeout.connect(self._stall_check)
+        self.stall_timer.start()
+        self._dev_busy = False
+        self._dev_ms_max = 0.0     # slowest device check since the last status line
+        self._dev_ms_n = 0
 
         # --- state ----------------------------------------------------------
         self.item: Optional[Item] = None
@@ -1142,6 +1188,19 @@ class PlayerPage(QWidget):
         # video is applied once its details arrive. On a reopen, keep whatever was showing.
         opts["sid"] = self._reopen_sid()
         log.info(f"open {'local preload' if p and url == prefetch.url_for(p) else 'relay' if url.startswith('http://127.') else 'server'} at {time_str(at)}")
+        # TEST switches (Settings → AirPods playback test), read each time a video opens.
+        self.video.report_swap = bool(self.ctx.settings["reportSwap"])
+        self.video.block_target = bool(self.ctx.settings["blockForTarget"])
+        if self.audio_device:
+            self._apply_audio_buffer(self.audio_device)
+        try:
+            m["video-sync"] = self.ctx.settings["videoSync"] or "audio"
+        except Exception as e:  # noqa: BLE001
+            log.warn(f"video-sync {self.ctx.settings['videoSync']} not accepted: {e}")
+        log.info(f"TEST switches: video-sync {self.ctx.settings['videoSync']} · report swaps "
+                 f"{'on' if self.video.report_swap else 'off'} · wait for frame time "
+                 f"{'on' if self.video.block_target else 'off'} · Bluetooth buffer "
+                 f"{'0.6 s' if self.ctx.settings['btBuffer'] else 'off'} · sound {self.audio_device or '?'}")
         keep_paused = direct and bool(getattr(self, "user_paused", False))
         m.loadfile(url, **opts)
         if keep_paused:
@@ -1480,8 +1539,8 @@ class PlayerPage(QWidget):
             return "your current speakers"
         return self.audio_device
 
-    def _apply_audio_delay(self, force=False):
-        name = audiodev.default_output_name() or "Default"
+    def _apply_audio_delay(self, force=False, name: Optional[str] = None):
+        name = name or audiodev.default_output_name() or "Default"
         if name == self.audio_device and not force:
             return
         changed = self.audio_device is not None and name != self.audio_device
@@ -1491,14 +1550,70 @@ class PlayerPage(QWidget):
             self.video.mpv["audio-delay"] = ms / 1000
         except Exception:
             pass
+        self._apply_audio_buffer(name)
         if changed:
             log.info(f"Sound output changed to {name}")
         if changed and self.active:
             self._toast(f"Audio: {name}" + (f"  ·  delay {ms:+d} ms" if ms else ""))
 
+    # Bluetooth headphones (AirPods etc.) sometimes stall for a moment. With only the default 0.2 s of sound
+    # queued they run dry ("Audio device underrun" in the log) and the picture skips frames to catch up. Keeping
+    # 0.6 s queued for Bluetooth covers those stalls. Lip sync is unaffected (the player accounts for the buffer);
+    # pause and volume just respond a touch later.
+    BT_WORDS = ("airpods", "bluetooth", "buds", "beats", "bose", "jabra", "hands-free", "wh-1000", "wf-1000")
+
+    @classmethod
+    def _is_bluetooth(cls, name: str) -> bool:
+        n = (name or "").lower()
+        return any(w in n for w in cls.BT_WORDS) or n.endswith(" stereo)")
+
+    def _apply_audio_buffer(self, name: str):
+        want = 0.6 if self._is_bluetooth(name) and self.ctx.settings["btBuffer"] else 0.2
+        if abs(getattr(self, "_audio_buffer", 0.2) - want) < 0.01:
+            return
+        self._audio_buffer = want
+        try:
+            m = self.video.mpv
+            m["audio-buffer"] = want
+            if self.active:
+                m.command("ao-reload")
+            log.info(f"Sound buffer {want:.1f} s for {name} ({'Bluetooth' if want > 0.2 else 'not Bluetooth'})")
+        except Exception as e:  # noqa: BLE001
+            log.warn(f"couldn't set the sound buffer: {e}")
+
     def _check_audio_device(self):
+        # TEST: the Windows sound-device lookup used to run here, on the thread that draws the video, every 3 s.
+        # It now runs on its own thread and only its answer comes back; how long it took is logged.
+        if not self.active or self._dev_busy:
+            return
+        self._dev_busy = True
+
+        def job():
+            t0 = time.perf_counter()
+            name = audiodev.default_output_name() or "Default"
+            self.device_found.emit(name, (time.perf_counter() - t0) * 1000)
+        _DEVICE_POOL.submit(job)
+
+    def _stall_check(self):
+        now = time.perf_counter()
+        last, self._stall_last = self._stall_last, now
+        if last is None or not self.active:
+            return
+        late = (now - last) * 1000 - 50
+        if late > 30:
+            self._stalls += 1
+            self._stall_ms_max = max(self._stall_ms_max, late)
+            if late >= 100:
+                log.warn(f"window thread stalled {late:.0f} ms at {time_str(self.cur)}")
+
+    def _device_found(self, name: str, ms: float):
+        self._dev_busy = False
+        self._dev_ms_max = max(self._dev_ms_max, ms)
+        self._dev_ms_n += 1
+        if ms > 30:
+            log.warn(f"sound device check took {ms:.0f} ms")
         if self.active:
-            self._apply_audio_delay()
+            self._apply_audio_delay(name=name)
 
     def _show_audio_delay(self):
         self._apply_audio_delay()
@@ -1824,11 +1939,37 @@ class PlayerPage(QWidget):
                 log.info(f"state: {', '.join(what) or 'playing'} ({self.mode}) {self._state_line()}")
             self._log_state = st
         if self.has_played and now >= self._beat_at:
-            self._beat_at = now + float(os.environ.get("ICE_BEAT_SECS", 60))
-            drops = int(self._prop("frame-drop-count") or 0) + int(self._prop("vo-delayed-frame-count") or 0)
-            log.info(f"status {self._state_line()} {self._frames_line()}"
-                     + (f"  ← {drops - self._last_drops} more dropped/late frames this minute" if drops - self._last_drops > 5 else ""))
-            self._last_drops = drops
+            beat = float(os.environ.get("ICE_BEAT_SECS", 5))   # TEST build: every 5 s (normally 60)
+            self._beat_at = now + beat
+            g = self._prop
+            cnt = {k: int(g(k) or 0) for k in ("frame-drop-count", "decoder-frame-drop-count",
+                                                 "vo-delayed-frame-count", "mistimed-frame-count")}
+            cnt["underruns"] = MpvWidget.underruns
+            prev = getattr(self, "_beat_prev", None) or cnt
+            d = {k: cnt[k] - prev[k] for k in cnt}
+            self._beat_prev = cnt
+            scr = self.screen() or QApplication.primaryScreen()
+            v = self.video
+            stalls, stall_max = self._stalls, self._stall_ms_max
+            log.info(
+                f"frames +{d['frame-drop-count']} dropped (total {cnt['frame-drop-count']}) · "
+                f"+{d['decoder-frame-drop-count']} decoder dropped ({cnt['decoder-frame-drop-count']}) · "
+                f"+{d['vo-delayed-frame-count']} delayed ({cnt['vo-delayed-frame-count']}) · "
+                f"+{d['mistimed-frame-count']} mistimed ({cnt['mistimed-frame-count']}) · "
+                f"av {(g('avsync') or 0) * 1000:+.0f} ms · video {g('container-fps') or 0:.3f} fps · "
+                f"screen {scr.refreshRate() if scr else 0:.2f} Hz · mpv display {g('display-fps') or 0:.2f} Hz · "
+                f"display sync active {g('display-sync-active')} · sync {g('video-sync')} · "
+                f"sound underruns +{d['underruns']} ({cnt['underruns']}) · sound {self.audio_device or '?'} "
+                f"buffer {getattr(self, '_audio_buffer', 0.2):.1f}s · device check slowest {self._dev_ms_max:.0f} ms "
+                f"({self._dev_ms_n}) · loaded ahead {self.buffered:.0f}s · report swaps "
+                f"{'on' if v.report_swap else 'off'} ({v.swaps}) · wait for frame time {'on' if v.block_target else 'off'} · "
+                f"slowest render {v.render_ms_max:.0f} ms · window stalls >30ms {stalls} (worst {stall_max:.0f} ms) · "
+                f"{'paused' if g('pause') else 'playing'}"
+                + ("  ←" if d['frame-drop-count'] or d['vo-delayed-frame-count'] or d['underruns'] else ""))
+            v.render_ms_max = 0.0
+            self._stalls, self._stall_ms_max = 0, 0.0
+            self._dev_ms_max = 0.0
+            self._dev_ms_n = 0
 
     def _prop(self, name, default=None):
         try:

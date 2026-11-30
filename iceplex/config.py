@@ -60,6 +60,11 @@ class Settings:
         "maximized": False,
         "mirrorDevice": "",   # second headphones that also get the sound ("" = off)
         "mirrorDelayMs": 0,
+        # AirPods test switches. Defaults = build 52 playback, except the Bluetooth sound buffer (test 44).
+        "videoSync": "audio",       # audio (build 52) / display-resample
+        "reportSwap": False,        # tell mpv when frames reach the screen (build 52: off)
+        "blockForTarget": True,     # mpv waits on the drawing thread until a frame is due (build 52: on)
+        "btBuffer": True,           # 0.6 s sound buffer for Bluetooth (build 52: 0.2 s)
         "ratingsShown": ["rt", "pop", "imdb", "tmdb"],   # badges on title pages
         "posterRating": "imdb",                          # the one on posters ("none" = no badge)
         "seerrUrl": "",   # Seerr, for Discover and requesting things not in the library (none until it's set up)
