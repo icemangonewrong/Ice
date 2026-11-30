@@ -1,6 +1,7 @@
 """Talks to plex.tv and to your Plex Media Server."""
 from __future__ import annotations
 
+import json
 import urllib.parse
 import uuid
 from typing import Callable, Optional
@@ -397,13 +398,15 @@ class PlexClient:
         params.setdefault("includeGuids", 1)   # IMDb IDs, for the IMDb ratings
         return self._server_req("GET", path, params, timeout).json()
 
-    def _fire(self, path: str, params=None):
+    def _fire(self, path: str, params=None) -> bool:
         """Progress reports, watched/unwatched: retried on a working address, so they aren't lost when one
-        address is down (that kept Continue Watching on the server out of date)."""
+        address is down (that kept Continue Watching on the server out of date). True if it got through."""
         try:
             self._server_req("GET", path, params, 10)
+            return True
         except Exception as e:  # noqa: BLE001
             print(f"couldn't tell the server {path} ({type(e).__name__})")
+            return False
 
     @staticmethod
     def _items(data: dict) -> list[Item]:
@@ -576,9 +579,53 @@ class PlexClient:
     # -- watch state -------------------------------------------------------------
 
     def report_timeline(self, item: Item, state: str, time_ms: int, duration_ms: int):
-        self._fire("/:/timeline", {
-            "ratingKey": item.key, "key": f"/library/metadata/{item.key}",
-            "state": state, "time": int(time_ms), "duration": int(duration_ms)})
+        params = {"ratingKey": item.key, "key": f"/library/metadata/{item.key}",
+                  "state": state, "time": int(time_ms), "duration": int(duration_ms)}
+        if self._fire("/:/timeline", params):
+            if self._pending:
+                self.flush_pending()
+        elif state in ("stopped", "paused"):
+            # No address answered: keep this spot and send it when the server is back (or next launch),
+            # so Continue Watching isn't left at an older spot.
+            self._pending[item.key] = params
+            self._save_pending()
+            print(f"saved the spot for {item.key} to send later")
+
+    # -- progress that couldn't be sent yet ------------------------------------------------
+
+    @property
+    def _pending(self) -> dict:
+        if not hasattr(self, "_pending_data"):
+            try:
+                self._pending_data = json.loads(self._pending_file().read_text(encoding="utf-8"))
+            except Exception:  # noqa: BLE001
+                self._pending_data = {}
+        return self._pending_data
+
+    @staticmethod
+    def _pending_file():
+        from pathlib import Path
+        from .config import cache_dir
+        return Path(cache_dir()) / "pending_progress.json"
+
+    def _save_pending(self):
+        try:
+            self._pending_file().write_text(json.dumps(self._pending), encoding="utf-8")
+        except OSError:
+            pass
+
+    def flush_pending(self) -> int:
+        """Sends saved spots; returns how many are still waiting."""
+        if not self.server:
+            return len(self._pending)
+        for key, params in list(self._pending.items()):
+            if self._fire("/:/timeline", dict(params, state="stopped")):
+                self._pending.pop(key, None)
+                print(f"sent the saved spot for {key}")
+            else:
+                break
+        self._save_pending()
+        return len(self._pending)
 
     def mark_watched(self, key: str):
         self._fire("/:/scrobble", {"identifier": "com.plexapp.plugins.library", "key": key})

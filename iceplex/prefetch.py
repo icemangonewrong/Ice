@@ -209,30 +209,33 @@ class _Handler(BaseHTTPRequestHandler):
     def _send_range(self, p: Preload, a: int, b: int):
         pos = a
         upstream = None
-        st = getattr(p, "store", None)
-        writer = st.writer() if st else None
+        store = getattr(p, "store", None)    # saved video on disk (never reuse this name for a byte offset)
+        writer = store.writer() if store else None
         while pos <= b:
-            if st and st.has(pos):
+            if store and store.has(pos):
                 # Saved on disk from an earlier time: no download needed.
-                data = st.read(pos, b + 1)
+                data = store.read(pos, b + 1)
                 if data:
                     self.wfile.write(data)
                     pos += len(data)
                     continue
             part = p.part_at(pos)
             if part:
-                st, buf = part
-                end = min(st + len(buf), b + 1)
+                part_start, buf = part
+                end = min(part_start + len(buf), b + 1)
                 if end <= b and upstream is None and p.part_at(end) is None:
                     # Open the connection for what follows while this piece is sent.
                     nxt = p.next_start(end)
                     upstream = self._up = _Opener(p.url, end, min(b, nxt - 1) if nxt else b)
                 for i in range(pos, end, CHUNK):
-                    self.wfile.write(buf[i - st:min(i + CHUNK, end) - st])
+                    piece = buf[i - part_start:min(i + CHUNK, end) - part_start]
+                    if writer:
+                        writer.feed(i, piece)     # preloaded bytes go into the saved video too
+                    self.wfile.write(piece)
                 pos = end
                 continue
             nxt = p.next_start(pos)
-            saved = st.next_saved(pos) if st else None
+            saved = store.next_saved(pos) if store else None
             nxt = min(x for x in (nxt, saved) if x) if (nxt or saved) else None
             up_end = min(b, nxt - 1) if nxt else b
             try:
@@ -304,11 +307,23 @@ class _Handler(BaseHTTPRequestHandler):
 
 
 def _open(url, start, end):
+    """The bytes start..end from the server. Refuses any answer that isn't exactly those bytes, so wrong data
+    never reaches the player or the saved video."""
     r = requests.get(url, headers={"Range": f"bytes={start}-{end}"}, stream=True, timeout=(10, 15))
-    if r.status_code not in (200, 206):
-        r.close()
-        raise IOError(f"server returned {r.status_code}")
-    return r
+    if r.status_code == 206:
+        cr = r.headers.get("Content-Range", "")
+        try:
+            got = int(cr.split()[1].split("-")[0])
+        except (IndexError, ValueError):
+            got = None
+        if got != start:
+            r.close()
+            raise IOError(f"server sent the wrong part ({cr or 'no Content-Range'} for byte {start})")
+        return r
+    if r.status_code == 200 and start == 0:
+        return r     # the whole file from the start: fine
+    r.close()
+    raise IOError(f"server returned {r.status_code} for byte {start}")
 
 
 class _Opener:

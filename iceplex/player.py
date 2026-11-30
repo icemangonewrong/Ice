@@ -519,7 +519,8 @@ class PlayerPage(QWidget):
         self.video = MpvWidget(self)
         self.video.mpv_event.connect(self._mpv_event)
         m = self.video.mpv
-        m.volume = int(ctx.settings["volume"] or 100)
+        vol = ctx.settings["volume"]
+        m.volume = int(vol) if vol is not None else 100   # 0 is a real choice, not "unset"
         m.mute = bool(ctx.settings["muted"])
 
         # --- close button (top left) ----------------------------------------
@@ -904,6 +905,9 @@ class PlayerPage(QWidget):
         self.show_controls()
         self.setFocus()
         client = self.ctx.client
+        # Latest click wins: if you start something else before this one's details arrive, this one is dropped.
+        self._start_gen = getattr(self, "_start_gen", 0) + 1
+        gen = self._start_gen
 
         def prepare():
             target = item
@@ -918,7 +922,16 @@ class PlayerPage(QWidget):
                 print("fresh details failed, using the list's:", e)
             return target
 
-        run_bg(prepare, lambda t: self._load(t, from_start), lambda e: self._fatal(str(e)))
+        def ready(t):
+            if gen == self._start_gen:
+                self._load(t, from_start)
+            else:
+                log.info(f"dropped an older start ({t.display_title}): something newer was picked")
+
+        def failed(e):
+            if gen == self._start_gen:
+                self._fatal(str(e))
+        run_bg(prepare, ready, failed)
 
     def _load(self, item: Item, from_start: bool):
         if not self.active:
@@ -1129,7 +1142,13 @@ class PlayerPage(QWidget):
         # video is applied once its details arrive. On a reopen, keep whatever was showing.
         opts["sid"] = self._reopen_sid()
         log.info(f"open {'local preload' if p and url == prefetch.url_for(p) else 'relay' if url.startswith('http://127.') else 'server'} at {time_str(at)}")
+        keep_paused = direct and bool(getattr(self, "user_paused", False))
         m.loadfile(url, **opts)
+        if keep_paused:
+            # A reconnect while you had it paused: stay paused.
+            m.pause = True
+            self._set_play_icon(False)
+            return
         m.pause = False
         self.user_paused = False
         self._set_play_icon(True)

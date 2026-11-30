@@ -36,6 +36,17 @@ class Context(QObject):
         self.client.server = self.settings["server"]
         self.client.on_server_changed = lambda s: self.settings.__setitem__("server", s)
         self.sections: list[dict] = []
+        # Spots that couldn't be sent when you stopped (no server address answered): try again every minute.
+        self._pending_timer = QTimer(self)
+        self._pending_timer.timeout.connect(self._send_pending)
+        self._pending_timer.start(60_000)
+        QTimer.singleShot(5000, self._send_pending)
+
+    def _send_pending(self):
+        if self.client._pending and self.client.server:
+            from .util import run_bg
+            run_bg(self.client.flush_pending, lambda left: None if left else self.data_changed.emit(),
+                   lambda e: None)
 
     # -- account / server -------------------------------------------------
     def set_token(self, token):
