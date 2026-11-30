@@ -66,6 +66,7 @@ class Settings:
         "blockForTarget": True,     # mpv waits on the drawing thread until a frame is due (build 52: on)
         "btBuffer": True,           # 0.6 s sound buffer for Bluetooth (build 52: 0.2 s)
         "gcTuned": False,           # Python memory cleanup kept short during playback (build 52: off)
+        "asyncProps": True,         # read player status from mpv's own updates, never wait on it (build 52: off)
         "ratingsShown": ["rt", "pop", "imdb", "tmdb"],   # badges on title pages
         "posterRating": "imdb",                          # the one on posters ("none" = no badge)
         "seerrUrl": "",   # Seerr, for Discover and requesting things not in the library (none until it's set up)

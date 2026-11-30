@@ -595,21 +595,21 @@ class _StallSampler:
 
 _SAMPLER = None
 
-SWITCH_KEYS = ("videoSync", "reportSwap", "blockForTarget", "btBuffer", "gcTuned")
-_B52 = {"videoSync": "audio", "reportSwap": False, "blockForTarget": True, "btBuffer": False, "gcTuned": False}
+SWITCH_KEYS = ("videoSync", "reportSwap", "blockForTarget", "btBuffer", "gcTuned", "asyncProps")
+_B52 = {"videoSync": "audio", "reportSwap": False, "blockForTarget": True, "btBuffer": False, "gcTuned": False,
+        "asyncProps": False}
 # The automatic test: each step adds one change to the one before it (except the first two), so the log shows
 # what each change did. Simpler steps win ties.
 TEST_STEPS = [
     ("Build 52 (as it was)", dict(_B52)),
-    ("No waiting on the window", dict(_B52, blockForTarget=False)),
-    ("+ Bluetooth sound buffer", dict(_B52, blockForTarget=False, btBuffer=True)),
-    ("+ short memory cleanups", dict(_B52, blockForTarget=False, btBuffer=True, gcTuned=True)),
-    ("+ report shown frames", dict(_B52, blockForTarget=False, btBuffer=True, gcTuned=True, reportSwap=True)),
-    ("+ screen-timed video", dict(_B52, blockForTarget=False, btBuffer=True, gcTuned=True, reportSwap=True,
+    ("Window never waits on player status", dict(_B52, asyncProps=True)),
+    ("+ no waiting for frame time", dict(_B52, asyncProps=True, blockForTarget=False)),
+    ("+ Bluetooth sound buffer", dict(_B52, asyncProps=True, blockForTarget=False, btBuffer=True)),
+    ("+ screen-timed video", dict(_B52, asyncProps=True, blockForTarget=False, btBuffer=True, reportSwap=True,
                                   videoSync="display-resample")),
 ]
 TEST_SETTLE = 6      # seconds of playing before each step is measured (settings settle in)
-TEST_MEASURE = 40    # seconds measured per step
+TEST_MEASURE = 60    # seconds measured per step
 
 
 class PlayerPage(QWidget):
@@ -722,7 +722,7 @@ class PlayerPage(QWidget):
         self.test_btn.setText("Test")
         self.test_btn.setCursor(Qt.PointingHandCursor)
         self.test_btn.setFocusPolicy(Qt.NoFocus)
-        self.test_btn.setToolTip("Smoothness test (T): tries 6 playback settings for about 45 s each and keeps the best")
+        self.test_btn.setToolTip("Smoothness test (T): tries 5 playback setups for about a minute each and keeps the best")
         self.test_btn.setStyleSheet("QToolButton { color: white; font-weight: 600; border: 1px solid rgba(255,255,255,0.5);"
                                     " border-radius: 12px; padding: 4px 12px; }"
                                     "QToolButton:hover { background: rgba(255,255,255,0.14); }")
@@ -1679,6 +1679,7 @@ class PlayerPage(QWidget):
         """Puts the test switches into effect now (they also stay saved for the next video)."""
         m = self.video.mpv
         self.video.report_swap = bool(sw["reportSwap"])
+        self._async = bool(sw["asyncProps"])
         self.video.block_target = bool(sw["blockForTarget"])
         sync = sw["videoSync"] or "audio"
         try:
@@ -1687,12 +1688,9 @@ class PlayerPage(QWidget):
                 # sync never actually turns on: the log showed "display sync active False").
                 scr = self.screen() or QApplication.primaryScreen()
                 hz = scr.refreshRate() if scr else 60.0
-                for opt in ("display-fps-override", "override-display-fps"):
-                    try:
-                        m[opt] = hz
-                        break
-                    except Exception:  # noqa: BLE001
-                        continue
+                self._set_display_fps(hz)
+            else:
+                self._set_display_fps(0)   # 0 = unset (the last test left 60 set: ~19 dropped frames a second)
             m["video-sync"] = sync
         except Exception as e:  # noqa: BLE001
             log.warn(f"video-sync {sync} not accepted: {e}")
@@ -1704,7 +1702,17 @@ class PlayerPage(QWidget):
         log.info(f"TEST switches: video-sync {sync} · report swaps {'on' if sw['reportSwap'] else 'off'} · "
                  f"wait for frame time {'on' if sw['blockForTarget'] else 'off'} · Bluetooth buffer "
                  f"{'0.6 s' if sw['btBuffer'] else 'off'} · memory cleanup {'tuned' if sw['gcTuned'] else 'normal'} · "
+                 f"status reads {'never wait' if sw['asyncProps'] else 'wait on player'} · "
                  f"sound {self.audio_device or '?'}")
+
+    def _set_display_fps(self, hz):
+        m = self.video.mpv
+        for opt in ("display-fps-override", "override-display-fps"):
+            try:
+                m[opt] = hz
+                return
+            except Exception:  # noqa: BLE001
+                continue
 
     # --- Automatic smoothness test --------------------------------------------------------------------------
     def start_smooth_test(self):
@@ -2204,11 +2212,30 @@ class PlayerPage(QWidget):
             self._dev_ms_n = 0
 
     def _prop(self, name, default=None):
-        try:
-            v = self.video.mpv._get_property(name)
-            return default if v is None else v
-        except Exception:
-            return default
+        """Player status. Asking mpv directly makes the window wait until mpv's core is free — the log showed
+        that wait reaching 120-250 ms (frozen picture, dropped frames). With asyncProps on, mpv sends each
+        value as it changes (on its own thread) and this just reads the latest one."""
+        if not getattr(self, "_async", self.ctx.settings["asyncProps"]):
+            try:
+                v = self.video.mpv._get_property(name)
+                return default if v is None else v
+            except Exception:
+                return default
+        cache = self.__dict__.setdefault("_pcache", {})
+        if name not in cache:
+            try:
+                cache[name] = self.video.mpv._get_property(name)     # first value straight away (once)
+            except Exception:  # noqa: BLE001
+                cache[name] = None
+            try:
+                self.video.mpv.observe_property(name, self._prop_changed)
+            except Exception as e:  # noqa: BLE001
+                log.warn(f"can't watch {name}: {e}")
+        v = cache.get(name)
+        return default if v is None else v
+
+    def _prop_changed(self, name, value):
+        self._pcache[name] = value      # called on mpv's event thread; a dict write is safe
 
     def _tick(self):
         if not self.active or not self.item:

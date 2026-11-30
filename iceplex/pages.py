@@ -824,7 +824,7 @@ class SettingsPage(ScrollPage):
         for key, text in (("reportSwap", "Report shown frames to the player (build 52: off)"),
                           ("blockForTarget", "Player waits for each frame's time on the window thread (build 52: on)"),
                           ("btBuffer", "0.6 s sound buffer for Bluetooth headphones (build 52: off)"),
-                          ("gcTuned", "Keep Python memory cleanups short while playing (build 52: off)")):
+                          ("asyncProps", "Never make the window wait on the player for status (build 52: off)")):
             cb = QCheckBox(text)
             cb.setChecked(bool(st[key]))
             cb.toggled.connect(lambda on, key=key: st.__setitem__(key, on))
