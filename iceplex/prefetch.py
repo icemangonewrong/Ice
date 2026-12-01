@@ -118,6 +118,13 @@ class Preload:
                         return
                     if r.status_code == 200 and a > 0:
                         return
+                    if r.status_code == 206:
+                        rng = check_range(r.headers.get("Content-Range", ""), a, a + n - 1, self.size)
+                        if not rng:
+                            print(f"preload: wrong part from server ({r.headers.get('Content-Range')}) for byte {a}")
+                            self.parts.remove([a, buf])
+                            return
+                        n = min(n, rng[1] - a + 1)
                     m = re.search(r"/(\d+)$", r.headers.get("Content-Range", ""))
                     if m:
                         self.size = int(m.group(1))
@@ -226,7 +233,7 @@ class _Handler(BaseHTTPRequestHandler):
                 if end <= b and upstream is None and p.part_at(end) is None:
                     # Open the connection for what follows while this piece is sent.
                     nxt = p.next_start(end)
-                    upstream = self._up = _Opener(p.url, end, min(b, nxt - 1) if nxt else b)
+                    upstream = self._up = _Opener(p.url, end, min(b, nxt - 1) if nxt else b, p.size)
                 for i in range(pos, end, CHUNK):
                     piece = buf[i - part_start:min(i + CHUNK, end) - part_start]
                     if writer:
@@ -238,13 +245,14 @@ class _Handler(BaseHTTPRequestHandler):
             saved = store.next_saved(pos) if store else None
             nxt = min(x for x in (nxt, saved) if x) if (nxt or saved) else None
             up_end = min(b, nxt - 1) if nxt else b
+            began, failed = pos, False
             try:
                 if upstream and upstream.start == pos:
                     r = upstream.get()
                 else:
                     if upstream:
                         upstream.close()
-                    r = _open(p.url, pos, up_end)
+                    r = _open(p.url, pos, up_end, p.size)
                 upstream = self._up = None
                 with r:
                     for chunk in r.iter_content(CHUNK):
@@ -259,7 +267,10 @@ class _Handler(BaseHTTPRequestHandler):
                 raise          # the player hung up (seek, stop): nothing to do
             except Exception as e:  # noqa: BLE001  (lost the server: retry below)
                 upstream = self._up = None
+                failed = True
                 print(f"relay: lost the server at byte {pos}: {type(e).__name__}")
+            if pos <= up_end and not failed and pos > began:
+                continue       # the server sent a shorter part than asked (allowed): ask for the rest right away
             if pos <= up_end:
                 # Connection to the server dropped (dead zone, hotspot lost service...). Keep the player's
                 # connection open and keep trying the server in the background until it answers, then carry
@@ -296,8 +307,13 @@ class _Handler(BaseHTTPRequestHandler):
                     p.url = alt
                     print("relay: switched to another server address that answers")
             try:
-                r = _open(p.url, pos, pos)
-                r.close()
+                r = _open(p.url, pos, pos, p.size)
+                try:
+                    got = next(r.iter_content(1), b"")
+                finally:
+                    r.close()
+                if not got:
+                    raise IOError("server answered but sent no data")
                 print(f"relay: server back after {time.monotonic() - t0:.0f} s ({n} tries); continuing from byte {pos}")
                 return True
             except Exception as e:  # noqa: BLE001
@@ -306,19 +322,33 @@ class _Handler(BaseHTTPRequestHandler):
                           f"trying every {RETRY_WAITS[-1]} s")
 
 
-def _open(url, start, end):
+def check_range(cr: str, start: int, end: int, size=None):
+    """Content-Range 'bytes a-b/total' must start exactly at start, end inside what was asked, and (when the
+    file size is known) give that size. Returns (a, b) or None. A shorter part than asked is fine (HTTP allows
+    it): the caller only uses the bytes that actually arrive and asks again from there."""
+    m = re.fullmatch(r"\s*bytes\s+(\d+)-(\d+)/(\d+|\*)\s*", cr or "")
+    if not m:
+        return None
+    a, b = int(m.group(1)), int(m.group(2))
+    total = None if m.group(3) == "*" else int(m.group(3))
+    if a != start or b < a or b > end:
+        return None
+    if size and total is not None and total != size:
+        return None
+    if total is not None and b >= total:
+        return None
+    return a, b
+
+
+def _open(url, start, end, size=None):
     """The bytes start..end from the server. Refuses any answer that isn't exactly those bytes, so wrong data
     never reaches the player or the saved video."""
     r = requests.get(url, headers={"Range": f"bytes={start}-{end}"}, stream=True, timeout=(10, 15))
     if r.status_code == 206:
         cr = r.headers.get("Content-Range", "")
-        try:
-            got = int(cr.split()[1].split("-")[0])
-        except (IndexError, ValueError):
-            got = None
-        if got != start:
+        if not check_range(cr, start, end, size):
             r.close()
-            raise IOError(f"server sent the wrong part ({cr or 'no Content-Range'} for byte {start})")
+            raise IOError(f"server sent the wrong part ({cr or 'no Content-Range'} for bytes {start}-{end})")
         return r
     if r.status_code == 200 and start == 0:
         return r     # the whole file from the start: fine
@@ -329,16 +359,16 @@ def _open(url, start, end):
 class _Opener:
     """Opens an upstream connection in the background."""
 
-    def __init__(self, url, start, end):
+    def __init__(self, url, start, end, size=None):
         self.start = start
         self._r = None
         self._err = None
-        self._t = threading.Thread(target=self._go, args=(url, start, end), daemon=True)
+        self._t = threading.Thread(target=self._go, args=(url, start, end, size), daemon=True)
         self._t.start()
 
-    def _go(self, url, start, end):
+    def _go(self, url, start, end, size=None):
         try:
-            self._r = _open(url, start, end)
+            self._r = _open(url, start, end, size)
         except Exception as e:  # noqa: BLE001
             self._err = e
 

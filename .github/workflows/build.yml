@@ -24,31 +24,27 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt pyinstaller==6.22.3
 
-      # The video engine (mpv) for Windows, from the standard mpv Windows builds.
+      # The video engine (mpv) for Windows, from the standard mpv Windows builds. Pinned to one known build
+      # (the one tested in builds 55-58), so every Ice build ships the same player. To move to a newer one,
+      # change MPV_TAG/MPV_FILE and set MPV_SHA256 to the new file's SHA-256 (the log prints it).
       - name: Download libmpv
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          MPV_REPO: shinchiro/mpv-winbuild-cmake
+          MPV_TAG: "20261111"
+          MPV_FILE: mpv-dev-x86_64-20261111-git-bcde6b93cc.7z
+          MPV_SHA256: ""
         run: |
-          $repo = "shinchiro/mpv-winbuild-cmake"
-          $releases = gh release list --repo $repo --limit 20 --json tagName | ConvertFrom-Json
-          $found = $null
-          foreach ($r in $releases) {
-            $assets = (gh release view $r.tagName --repo $repo --json assets | ConvertFrom-Json).assets
-            $match = $assets | Where-Object { $_.name -match '^mpv-dev-x86_64-\d{8}-git-[0-9a-f]+\.7z$' } | Select-Object -First 1
-            if ($match) { $found = @{ tag = $r.tagName; name = $match.name }; break }
-          }
-          if (-not $found) {
-            Write-Host "Assets in the newest release:"
-            (gh release view $releases[0].tagName --repo $repo --json assets | ConvertFrom-Json).assets | ForEach-Object { Write-Host "  $($_.name)" }
-            throw "Couldn't find a libmpv download"
-          }
-          Write-Host "Using $($found.name) from release $($found.tag)"
-          gh release download $found.tag --repo $repo --pattern $found.name --dir mpvdl
-          7z x "mpvdl/$($found.name)" -ompv -y | Out-Null
+          gh release download $env:MPV_TAG --repo $env:MPV_REPO --pattern $env:MPV_FILE --dir mpvdl
+          $hash = (Get-FileHash "mpvdl/$env:MPV_FILE" -Algorithm SHA256).Hash.ToLower()
+          Write-Host "libmpv: $env:MPV_FILE (release $env:MPV_TAG) sha256 $hash"
+          if ($env:MPV_SHA256 -and $hash -ne $env:MPV_SHA256.ToLower()) { throw "libmpv checksum doesn't match the pinned one" }
+          7z x "mpvdl/$env:MPV_FILE" -ompv -y | Out-Null
           $dll = Get-ChildItem mpv -Recurse -Filter libmpv-2.dll | Select-Object -First 1
           if (-not $dll) { Get-ChildItem mpv -Recurse | ForEach-Object { Write-Host $_.FullName }; throw "libmpv-2.dll not in archive" }
           Copy-Item $dll.FullName .\libmpv-2.dll
+          Set-Content -Path libmpv-version.txt -Value "$env:MPV_FILE sha256 $hash"
 
       - name: Stamp build number
         shell: pwsh

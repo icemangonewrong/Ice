@@ -804,9 +804,10 @@ class SettingsPage(ScrollPage):
         prow.addStretch()
         self.body.addLayout(prow)
 
-        self.section("AirPods playback test", "Test switches, one at a time. Each takes effect the next time you "
-                     "start a video. Every 5 seconds the log records frame drops, A/V drift and sound underruns, so "
-                     "send the log after watching the same scene with each setting.")
+        self.section("Playback (advanced)", "Smoothness settings found with the AirPods tests (builds 54–58). Changes "
+                     "take effect the next time you start a video. Smoothness test: play a video and press T — it "
+                     "takes turns between build 52's settings and these for about 6½ minutes, then keeps the "
+                     "smoother one. Shift+T stops it.")
         st = self.ctx.settings
         sync_row = QHBoxLayout()
         sync_row.addWidget(label("Video timing"))

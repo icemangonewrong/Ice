@@ -48,6 +48,10 @@ class MpvWidget(QOpenGLWidget):
                            input_default_bindings="no", input_vo_keyboard="no", ytdl="no",
                            terminal="no", audio_client_name="Ice",
                            log_handler=self._mpv_log, loglevel="warn")
+        try:
+            log.info(f"player engine: {self.mpv.mpv_version}")
+        except Exception:  # noqa: BLE001
+            pass
         opts = {
             "hwdec": "auto-safe",
             "cache": "yes",
@@ -748,7 +752,8 @@ class PlayerPage(QWidget):
         self.expand_btn = tool("up", 26, "Open player")
         self.expand_btn.clicked.connect(self.expand)
         self.expand_btn.hide()
-        for w in (self.test_btn, self.tracks_btn, self.delay_btn, self.mute_btn, self.vol, self.fs_btn, self.expand_btn):
+        self.test_btn.hide()      # off the bar; the test runs with the T key (see Settings → Playback (advanced))
+        for w in (self.tracks_btn, self.delay_btn, self.mute_btn, self.vol, self.fs_btn, self.expand_btn):
             rh.addWidget(w)
 
         self.scrub = ScrubBar(self)
@@ -968,7 +973,7 @@ class PlayerPage(QWidget):
         self.mode = mode
         mini = mode == "mini"
         self.hide_timer.stop()
-        for w in (self.test_btn, self.tracks_btn, self.delay_btn, self.fs_btn, self.x_btn):
+        for w in (self.tracks_btn, self.delay_btn, self.fs_btn, self.x_btn):
             w.setVisible(not mini)
         for w in (self.stop_wrap, self.expand_btn):
             w.setVisible(mini)
@@ -1250,6 +1255,7 @@ class PlayerPage(QWidget):
     def _open(self, at: float, direct: bool = False):
         m = self.video.mpv
         self.file_loaded = False
+        self._opened_at = time.monotonic()
         url = self.ctx.client.direct_url(self.item)
         p = self.preload
         if not (p and p.key == self.item.key):
@@ -1463,10 +1469,18 @@ class PlayerPage(QWidget):
         if self.active:
             item, t, d = self.item, self.cur, self.dur
             if item:
+                # Save the spot on disk first (sent next launch if need be), then give the server at most 3 s,
+                # off the window thread, so a bad connection can't hold up closing.
+                import threading
+                c = self.ctx.client
                 try:
-                    self.ctx.client.report_timeline(item, "stopped", int(t * 1000), int(d * 1000))
-                except Exception:
+                    c.save_spot(item, int(t * 1000), int(d * 1000))
+                except Exception:  # noqa: BLE001
                     pass
+                th = threading.Thread(target=lambda: c.report_timeline(item, "stopped", int(t * 1000), int(d * 1000)),
+                                      daemon=True)
+                th.start()
+                th.join(3.0)
         self.active = False
         log.info("App closing")
         self.video.shutdown()
@@ -2070,6 +2084,7 @@ class PlayerPage(QWidget):
     FROZEN_WITH_DATA = 8.0     # not paused, video downloaded ahead, yet the picture doesn't move
     NO_DATA = 45.0             # waiting for video and nothing has arrived for this long (the relay retries meanwhile)
     SLOW_LIMIT = 90.0          # waiting for video this long even though bits trickle in
+    START_LIMIT = 30.0         # a video that hasn't started this long after opening is reopened (4 tries, then error)
 
     def _rebase_url(self, old: str) -> Optional[str]:
         """The relay lost the server: the same video on whichever server address answers now."""
@@ -2124,6 +2139,13 @@ class PlayerPage(QWidget):
             self._stall_since = now
             self._reconnects = 0
             self._stuck_since = None
+            return
+        if (not self.has_played and not paused and self.item is not None and not self.retry_timer.isActive()
+                and now - getattr(self, "_opened_at", now) > self.START_LIMIT):
+            # Never started: the relay would keep retrying forever and the spinner would never end. Reopen,
+            # and after a few tries show the error (your resume spot is kept: nothing was watched).
+            self._opened_at = now
+            self._schedule_retry(f"hasn't started after {self.START_LIMIT:.0f} s")
             return
         should_play = (self.has_played and not paused and not self.switching and not self.finishing
                        and not self.dragging and self.item is not None)
@@ -2185,7 +2207,7 @@ class PlayerPage(QWidget):
                 log.info(f"state: {', '.join(what) or 'playing'} ({self.mode}) {self._state_line()}")
             self._log_state = st
         if self.has_played and now >= self._beat_at:
-            beat = float(os.environ.get("ICE_BEAT_SECS", 5))   # TEST build: every 5 s (normally 60)
+            beat = float(os.environ.get("ICE_BEAT_SECS", 60))  # set ICE_BEAT_SECS=5 for the detailed test log
             self._beat_at = now + beat
             g = self._prop
             cnt = {k: int(g(k) or 0) for k in ("frame-drop-count", "decoder-frame-drop-count",

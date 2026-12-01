@@ -35,6 +35,10 @@ class Context(QObject):
         self.client.token = self.settings["token"]
         self.client.server = self.settings["server"]
         self.client.on_server_changed = lambda s: self.settings.__setitem__("server", s)
+        from . import vstore
+        from .util import run_bg as _run_bg
+        vstore.server_id = lambda: (self.client.server or {}).get("clientIdentifier", "")
+        _run_bg(vstore.drop_old_format, lambda _: None, lambda e: None)
         self.sections: list[dict] = []
         # Spots that couldn't be sent when you stopped (no server address answered): try again every minute.
         self._pending_timer = QTimer(self)

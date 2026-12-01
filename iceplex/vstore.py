@@ -24,6 +24,13 @@ _limit_gb = 10.0
 _total: Optional[int] = None      # bytes on disk (counted on first use)
 _playing: set[str] = set()        # never deleted while open
 _since_check = 0
+_trim_busy = False                # one cleanup at a time; more requests just ask it to look again
+_trim_again = False
+_full = False                     # over the limit with nothing deletable but the video playing: stop saving
+
+# The Plex server the videos come from (set by the window). A rating key only means one title on one server.
+server_id = lambda: ""            # noqa: E731
+VERSION = "v2"                    # bump to start fresh when the saved format or its checks change
 
 
 def root() -> Path:
@@ -35,7 +42,45 @@ def root() -> Path:
 def set_limit(gb: float):
     global _limit_gb
     _limit_gb = float(gb)
-    threading.Thread(target=trim, daemon=True).start()
+    request_trim()
+
+
+def drop_old_format():
+    """Saved by builds before 54 (no server in the name, older checks): start those fresh."""
+    global _total
+    n = 0
+    for d in root().iterdir():
+        if d.is_dir() and not d.name.endswith(VERSION):
+            shutil.rmtree(d, ignore_errors=True)
+            n += 1
+    if n:
+        print(f"video store: removed {n} copies saved by an older build")
+        with _lock:
+            _total = None
+
+
+def request_trim():
+    """Starts the cleanup unless it's already running (then it takes one more look when it finishes)."""
+    global _trim_busy, _trim_again
+    with _lock:
+        if _trim_busy:
+            _trim_again = True
+            return
+        _trim_busy = True
+
+    def run():
+        global _trim_busy, _trim_again
+        while True:
+            try:
+                trim()
+            except Exception as e:  # noqa: BLE001
+                print(f"video store: cleanup failed ({e})")
+            with _lock:
+                if not _trim_again:
+                    _trim_busy = False
+                    return
+                _trim_again = False
+    threading.Thread(target=run, daemon=True).start()
 
 
 def enabled() -> bool:
@@ -43,7 +88,13 @@ def enabled() -> bool:
 
 
 def _name(key: str, size: int) -> str:
-    return f"{key}-{size}"     # a new file for the same title (upgraded copy) gets its own folder
+    # A new file for the same title (upgraded copy) gets its own folder; so does the same key on another server.
+    sid = "".join(ch for ch in (server_id() or "") if ch.isalnum())[:12] or "local"
+    return f"{key}-{size}-{sid}{VERSION}"
+
+
+def _key_of(dirname: str) -> str:
+    return dirname.split("-", 1)[0]
 
 
 def _count() -> int:
@@ -70,7 +121,21 @@ class Store:
             os.utime(self.dir)            # "played recently": deleted last
         except OSError:
             pass
-        self.have = {int(f.stem) for f in self.dir.glob("*.p")}
+        self.have = set()
+        for f in self.dir.glob("*.p"):
+            try:
+                i = int(f.stem)
+                if f.stat().st_size == self._piece_len(i):
+                    self.have.add(i)
+                else:
+                    f.unlink()            # wrong length: never read it back
+            except (ValueError, OSError):
+                pass
+        for f in self.dir.glob("*.tmp"):  # left over from a crash
+            try:
+                f.unlink()
+            except OSError:
+                pass
 
     def _piece_len(self, i: int) -> int:
         return min(PIECE, self.size - i * PIECE)
@@ -99,9 +164,10 @@ class Store:
 
     def _save(self, i: int, data: bytes):
         global _total, _since_check
-        if i in self.have or not enabled():
+        if i in self.have or not enabled() or _full or len(data) != self._piece_len(i):
             return
-        tmp = self.dir / f"{i}.tmp"
+        # Its own temporary name: two downloads of the same piece can't write into one file.
+        tmp = self.dir / f"{i}.{threading.get_ident()}.{time.monotonic_ns()}.tmp"
         try:
             self.dir.mkdir(parents=True, exist_ok=True)
             with open(tmp, "wb") as f:
@@ -109,6 +175,10 @@ class Store:
             os.replace(tmp, self.dir / f"{i}.p")
         except OSError as e:
             print(f"video store: couldn't save ({e})")
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
             return
         self.have.add(i)
         with _lock:
@@ -118,7 +188,7 @@ class Store:
             if check:
                 _since_check = 0
         if check:
-            threading.Thread(target=trim, daemon=True).start()
+            request_trim()
 
 
 class Writer:
@@ -189,19 +259,20 @@ def drop(key: str):
 
 def trim():
     """Over the limit: delete the videos played longest ago until it fits (never the one playing)."""
-    global _total
+    global _total, _full
     limit = _limit_gb * 1e9
     with _lock:
         _total = None
         total = _count()
     if total <= limit:
+        _full = False
         return
     dirs = sorted((d for d in root().iterdir() if d.is_dir()), key=lambda d: d.stat().st_mtime)
     for d in dirs:
         if total <= limit * 0.95:
             break
-        key = d.name.rsplit("-", 1)[0]
-        if key in _playing:
+        key = _key_of(d.name)
+        if key in _playing and d.name.endswith(VERSION):
             continue
         n = sum(f.stat().st_size for f in d.glob("*.p") if f.exists())
         shutil.rmtree(d, ignore_errors=True)
@@ -209,6 +280,7 @@ def trim():
         print(f"video store: over {_limit_gb:g} GB, deleted {key} ({n / 1e9:.1f} GB, played longest ago)")
         with _lock:
             _stores.pop(d.name, None)
+    _full = total > limit           # only the playing video is left: don't keep growing past the limit
     with _lock:
         _total = None
 

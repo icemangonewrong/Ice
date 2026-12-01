@@ -579,27 +579,91 @@ class PlexClient:
     # -- watch state -------------------------------------------------------------
 
     def report_timeline(self, item: Item, state: str, time_ms: int, duration_ms: int):
+        """Tells Plex where you are. Reports for one title go out one at a time, newest wins: an older report
+        that is still waiting (or was saved for later) is never sent after a newer one got through, so
+        Continue Watching can't jump backward."""
         params = {"ratingKey": item.key, "key": f"/library/metadata/{item.key}",
                   "state": state, "time": int(time_ms), "duration": int(duration_ms)}
-        if self._fire("/:/timeline", params):
-            if self._pending:
-                self.flush_pending()
-        elif state in ("stopped", "paused"):
-            # No address answered: keep this spot and send it when the server is back (or next launch),
-            # so Continue Watching isn't left at an older spot.
-            self._pending[item.key] = params
+        pkey = self._pkey(item.key)
+        with self._plock:
+            self._seq += 1
+            seq = self._seq
+        with self._item_lock(pkey):
+            if seq < self._sent_seq.get(pkey, 0):
+                return                    # a newer report for this title already got through
+            ok = self._fire("/:/timeline", params)
+            with self._plock:
+                if ok:
+                    self._sent_seq[pkey] = seq
+                    old = self._pending.get(pkey)
+                    if old is not None and old.get("seq", 0) < seq:
+                        self._pending.pop(pkey, None)     # superseded: never replay it
+                        self._save_pending()
+                elif state in ("stopped", "paused"):
+                    # No address answered: keep this spot and send it when the server is back (or next launch).
+                    old = self._pending.get(pkey)
+                    if old is None or old.get("seq", 0) < seq:
+                        self._pending[pkey] = {"params": params, "seq": seq, "server": self._server_id()}
+                        self._save_pending()
+                        print(f"saved the spot for {item.key} to send later")
+        if ok and self._pending:
+            self.flush_pending()
+
+    def save_spot(self, item: Item, time_ms: int, duration_ms: int):
+        """Keeps this spot on disk to send later (used when Ice closes, before trying the server)."""
+        params = {"ratingKey": item.key, "key": f"/library/metadata/{item.key}",
+                  "state": "stopped", "time": int(time_ms), "duration": int(duration_ms)}
+        pkey = self._pkey(item.key)
+        with self._plock:
+            self._seq += 1
+            self._pending[pkey] = {"params": params, "seq": self._seq, "server": self._server_id()}
             self._save_pending()
-            print(f"saved the spot for {item.key} to send later")
 
     # -- progress that couldn't be sent yet ------------------------------------------------
+
+    def _server_id(self) -> str:
+        return (self.server or {}).get("clientIdentifier", "") or ""
+
+    def _pkey(self, rating_key: str) -> str:
+        # Saved spots belong to one server: a rating key means a different title on another server.
+        return f"{self._server_id()}:{rating_key}"
+
+    @property
+    def _plock(self):
+        if "_plock_obj" not in self.__dict__:
+            import threading
+            self.__dict__["_plock_obj"] = threading.RLock()
+            self.__dict__["_item_locks"] = {}
+            self.__dict__["_sent_seq"] = {}
+            self.__dict__["_seq"] = 0
+            self.__dict__["_flush_lock"] = threading.Lock()
+        return self.__dict__["_plock_obj"]
+
+    @property
+    def _sent_seq(self) -> dict:
+        self._plock
+        return self.__dict__["_sent_seq"]
+
+    def _item_lock(self, pkey: str):
+        import threading
+        with self._plock:
+            return self.__dict__["_item_locks"].setdefault(pkey, threading.Lock())
 
     @property
     def _pending(self) -> dict:
         if not hasattr(self, "_pending_data"):
-            try:
-                self._pending_data = json.loads(self._pending_file().read_text(encoding="utf-8"))
-            except Exception:  # noqa: BLE001
-                self._pending_data = {}
+            with self._plock:
+                try:
+                    raw = json.loads(self._pending_file().read_text(encoding="utf-8"))
+                except Exception:  # noqa: BLE001
+                    raw = {}
+                data = {}
+                for k, v in (raw or {}).items():
+                    if isinstance(v, dict) and "params" in v:
+                        data[k] = v
+                    elif isinstance(v, dict):          # saved by build 53: {ratingKey: params}, no server
+                        data[f":{k}"] = {"params": v, "seq": 0, "server": ""}
+                self._pending_data = data
         return self._pending_data
 
     @staticmethod
@@ -609,23 +673,52 @@ class PlexClient:
         return Path(cache_dir()) / "pending_progress.json"
 
     def _save_pending(self):
+        """Writes a new file and swaps it in, so closing Ice mid-write can't leave a broken file."""
+        import os
+        with self._plock:
+            data = json.dumps(self._pending)
+        f = self._pending_file()
+        tmp = f.with_name(f"{f.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
         try:
-            self._pending_file().write_text(json.dumps(self._pending), encoding="utf-8")
+            tmp.write_text(data, encoding="utf-8")
+            os.replace(tmp, f)
         except OSError:
-            pass
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
 
     def flush_pending(self) -> int:
-        """Sends saved spots; returns how many are still waiting."""
+        """Sends saved spots for the current server; returns how many are still waiting. One flush at a time."""
         if not self.server:
             return len(self._pending)
-        for key, params in list(self._pending.items()):
-            if self._fire("/:/timeline", dict(params, state="stopped")):
-                self._pending.pop(key, None)
-                print(f"sent the saved spot for {key}")
-            else:
-                break
-        self._save_pending()
-        return len(self._pending)
+        self._plock
+        lock = self.__dict__["_flush_lock"]
+        if not lock.acquire(blocking=False):
+            return len(self._pending)
+        try:
+            sid = self._server_id()
+            with self._plock:
+                todo = [(k, e) for k, e in self._pending.items() if e.get("server", "") in (sid, "")]
+            for k, e in todo:
+                pkey = self._pkey(e["params"]["ratingKey"])
+                with self._item_lock(pkey):
+                    if e.get("seq", 0) and e["seq"] < self._sent_seq.get(pkey, 0):
+                        ok = True                       # a newer report already went through
+                    else:
+                        ok = self._fire("/:/timeline", dict(e["params"], state="stopped"))
+                    with self._plock:
+                        if ok:
+                            if self._pending.get(k) is e:        # only what was actually sent
+                                self._pending.pop(k, None)
+                            self._sent_seq[pkey] = max(self._sent_seq.get(pkey, 0), e.get("seq", 0))
+                            print(f"sent the saved spot for {e['params']['ratingKey']}")
+                if not ok:
+                    break
+            self._save_pending()
+            return len(self._pending)
+        finally:
+            lock.release()
 
     def mark_watched(self, key: str):
         self._fire("/:/scrobble", {"identifier": "com.plexapp.plugins.library", "key": key})
