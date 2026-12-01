@@ -585,9 +585,7 @@ class PlexClient:
         params = {"ratingKey": item.key, "key": f"/library/metadata/{item.key}",
                   "state": state, "time": int(time_ms), "duration": int(duration_ms)}
         pkey = self._pkey(item.key)
-        with self._plock:
-            self._seq += 1
-            seq = self._seq
+        seq = self._next_seq()
         with self._item_lock(pkey):
             if seq < self._sent_seq.get(pkey, 0):
                 return                    # a newer report for this title already got through
@@ -614,12 +612,21 @@ class PlexClient:
         params = {"ratingKey": item.key, "key": f"/library/metadata/{item.key}",
                   "state": "stopped", "time": int(time_ms), "duration": int(duration_ms)}
         pkey = self._pkey(item.key)
+        seq = self._next_seq()
         with self._plock:
-            self._seq += 1
-            self._pending[pkey] = {"params": params, "seq": self._seq, "server": self._server_id()}
+            self._pending[pkey] = {"params": params, "seq": seq, "server": self._server_id()}
             self._save_pending()
 
     # -- progress that couldn't be sent yet ------------------------------------------------
+
+    def _next_seq(self) -> int:
+        """Report order that holds across restarts: the clock in microseconds, always above anything saved
+        (a saved spot from an earlier run can never look newer than a report made now)."""
+        import time
+        with self._plock:
+            floor = max([self._seq] + [e.get("seq", 0) for e in self._pending.values()])
+            self._seq = max(int(time.time() * 1e6), floor + 1)
+            return self._seq
 
     def _server_id(self) -> str:
         return (self.server or {}).get("clientIdentifier", "") or ""

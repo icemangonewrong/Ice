@@ -70,7 +70,7 @@ class Preload:
         it keeps retrying in the background (every 10 s) and carries on from the exact byte where it stopped."""
         p = cls(key, url, size, None)
         from . import vstore
-        p.store = vstore.get(key, size) if vstore.enabled() else None
+        p.store = vstore.get(key, size, url) if vstore.enabled() else None
         p.plan = []
         p.head_want = 0
         p.done = True
@@ -254,15 +254,18 @@ class _Handler(BaseHTTPRequestHandler):
                         upstream.close()
                     r = _open(p.url, pos, up_end, p.size)
                 upstream = self._up = None
+                ans_end = min(up_end, getattr(r, "ice_end", up_end))   # what this answer actually covers
                 with r:
                     for chunk in r.iter_content(CHUNK):
-                        take = chunk[:up_end + 1 - pos]
+                        take = chunk[:ans_end + 1 - pos]
                         if writer:
                             writer.feed(pos, take)
                         self.wfile.write(take)
                         pos += len(take)
-                        if pos > up_end:
+                        if pos > ans_end:
                             break
+                if pos <= ans_end:
+                    raise IOError(f"answer ended early at byte {pos} (promised up to {ans_end})")
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                 raise          # the player hung up (seek, stop): nothing to do
             except Exception as e:  # noqa: BLE001  (lost the server: retry below)
@@ -346,12 +349,15 @@ def _open(url, start, end, size=None):
     r = requests.get(url, headers={"Range": f"bytes={start}-{end}"}, stream=True, timeout=(10, 15))
     if r.status_code == 206:
         cr = r.headers.get("Content-Range", "")
-        if not check_range(cr, start, end, size):
+        rng = check_range(cr, start, end, size)
+        if not rng:
             r.close()
             raise IOError(f"server sent the wrong part ({cr or 'no Content-Range'} for bytes {start}-{end})")
+        r.ice_end = rng[1]          # last byte this answer promises: nothing past it is used
         return r
     if r.status_code == 200 and start == 0:
-        return r     # the whole file from the start: fine
+        r.ice_end = end              # the whole file from the start: use what was asked for
+        return r
     r.close()
     raise IOError(f"server returned {r.status_code} for byte {start}")
 
@@ -399,7 +405,7 @@ def register(p: Preload) -> str:
     srv = _ensure_server()
     from . import vstore
     if getattr(p, "store", None) is None and vstore.enabled() and p.size:
-        p.store = vstore.get(p.key, p.size)
+        p.store = vstore.get(p.key, p.size, p.url)
     with _lock:
         _preloads[p.token] = p
     return f"http://127.0.0.1:{srv.server_address[1]}/ice/{p.token}"

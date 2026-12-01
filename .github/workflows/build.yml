@@ -39,7 +39,8 @@ jobs:
           gh release download $env:MPV_TAG --repo $env:MPV_REPO --pattern $env:MPV_FILE --dir mpvdl
           $hash = (Get-FileHash "mpvdl/$env:MPV_FILE" -Algorithm SHA256).Hash.ToLower()
           Write-Host "libmpv: $env:MPV_FILE (release $env:MPV_TAG) sha256 $hash"
-          if ($env:MPV_SHA256 -and $hash -ne $env:MPV_SHA256.ToLower()) { throw "libmpv checksum doesn't match the pinned one" }
+          if (-not $env:MPV_SHA256) { throw "MPV_SHA256 isn't set: pin the file's checksum (printed above)" }
+          if ($hash -ne $env:MPV_SHA256.ToLower()) { throw "libmpv checksum doesn't match the pinned one" }
           7z x "mpvdl/$env:MPV_FILE" -ompv -y | Out-Null
           $dll = Get-ChildItem mpv -Recurse -Filter libmpv-2.dll | Select-Object -First 1
           if (-not $dll) { Get-ChildItem mpv -Recurse | ForEach-Object { Write-Host $_.FullName }; throw "libmpv-2.dll not in archive" }

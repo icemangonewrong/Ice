@@ -30,7 +30,7 @@ _full = False                     # over the limit with nothing deletable but th
 
 # The Plex server the videos come from (set by the window). A rating key only means one title on one server.
 server_id = lambda: ""            # noqa: E731
-VERSION = "v2"                    # bump to start fresh when the saved format or its checks change
+VERSION = "v3"                    # bump to start fresh when the saved format or its checks change
 
 
 def root() -> Path:
@@ -87,10 +87,20 @@ def enabled() -> bool:
     return _limit_gb > 0
 
 
-def _name(key: str, size: int) -> str:
-    # A new file for the same title (upgraded copy) gets its own folder; so does the same key on another server.
-    sid = "".join(ch for ch in (server_id() or "") if ch.isalnum())[:12] or "local"
-    return f"{key}-{size}-{sid}{VERSION}"
+def _name(key: str, size: int, ident: str = "") -> str:
+    # One folder per exact file: server + rating key + size + the file's own Plex path (part id and the
+    # file's timestamp), so a replaced file — even one of the same size — never reuses old pieces.
+    import hashlib
+    sid = hashlib.sha1((server_id() or "local").encode()).hexdigest()[:12]
+    fid = hashlib.sha1(ident.encode()).hexdigest()[:10] if ident else "nofile"
+    return f"{key}-{size}-{sid}{fid}{VERSION}"
+
+
+def ident_of(url: str) -> str:
+    """The file's identity from its Plex URL: /library/parts/<part id>/<file timestamp>/file.ext (no host,
+    no token), so the same file reached through another server address is still the same."""
+    from urllib.parse import urlsplit
+    return urlsplit(url or "").path
 
 
 def _key_of(dirname: str) -> str:
@@ -113,9 +123,9 @@ def _count() -> int:
 class Store:
     """One video's saved pieces."""
 
-    def __init__(self, key: str, size: int):
+    def __init__(self, key: str, size: int, ident: str = ""):
         self.key, self.size = key, size
-        self.dir = root() / _name(key, size)
+        self.dir = root() / _name(key, size, ident)
         self.dir.mkdir(parents=True, exist_ok=True)
         try:
             os.utime(self.dir)            # "played recently": deleted last
@@ -228,11 +238,13 @@ class Writer:
 _stores: dict[str, Store] = {}
 
 
-def get(key: str, size: int) -> Store:
+def get(key: str, size: int, url: str = "") -> Store:
+    ident = ident_of(url)
+    name = _name(key, size, ident)
     with _lock:
-        s = _stores.get(_name(key, size))
+        s = _stores.get(name)
         if s is None or not s.dir.exists():
-            s = _stores[_name(key, size)] = Store(key, size)
+            s = _stores[name] = Store(key, size, ident)
     return s
 
 

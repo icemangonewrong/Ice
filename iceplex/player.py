@@ -1480,6 +1480,13 @@ class PlayerPage(QWidget):
                 th = threading.Thread(target=lambda: c.report_timeline(item, "stopped", int(t * 1000), int(d * 1000)),
                                       daemon=True)
                 th.start()
+                # The window disappears right away; the last few seconds only pass in the background (the
+                # spot is already saved on disk if the server doesn't answer in time).
+                try:
+                    self.window().hide()
+                    QApplication.processEvents()
+                except Exception:  # noqa: BLE001
+                    pass
                 th.join(3.0)
         self.active = False
         log.info("App closing")
@@ -2254,10 +2261,7 @@ class PlayerPage(QWidget):
                 return default
         cache = self.__dict__.setdefault("_pcache", {})
         if name not in cache:
-            try:
-                cache[name] = self.video.mpv._get_property(name)     # first value straight away (once)
-            except Exception:  # noqa: BLE001
-                cache[name] = None
+            cache[name] = None      # mpv sends the current value right after this (no waiting on it here)
             try:
                 self.video.mpv.observe_property(name, self._prop_changed)
             except Exception as e:  # noqa: BLE001
