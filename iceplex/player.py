@@ -600,7 +600,9 @@ _B52 = {"videoSync": "audio", "reportSwap": False, "blockForTarget": True, "btBu
         "asyncProps": False}
 # The automatic test: each step adds one change to the one before it (except the first two), so the log shows
 # what each change did. Simpler steps win ties.
-_NEW = dict(_B52, asyncProps=True, blockForTarget=False, btBuffer=True)
+# Build 57 test: never waiting on status removed every freeze and sound gap, but turning off "wait for each frame's
+# time" doubled the dropped frames (they came with no freeze at all). So New keeps the frame-time wait on.
+_NEW = dict(_B52, asyncProps=True, blockForTarget=True, btBuffer=True)
 # Old and new take turns (twice each) so a calm or busy stretch of the movie can't decide it. Screen-timed video and
 # frame reports are left out: they never helped, and switching frame reports off mid-video made mpv drop most frames.
 TEST_STEPS = [
