@@ -34,7 +34,7 @@ jobs:
           MPV_REPO: shinchiro/mpv-winbuild-cmake
           MPV_TAG: "20261111"
           MPV_FILE: mpv-dev-x86_64-20261111-git-bcde6b93cc.7z
-          MPV_SHA256: ""
+          MPV_SHA256: "273c079b11ea5575822f972756f4c9a71149a5c10130353abeb8586738938452"
         run: |
           gh release download $env:MPV_TAG --repo $env:MPV_REPO --pattern $env:MPV_FILE --dir mpvdl
           $hash = (Get-FileHash "mpvdl/$env:MPV_FILE" -Algorithm SHA256).Hash.ToLower()
