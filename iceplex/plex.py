@@ -668,8 +668,8 @@ class PlexClient:
                 for k, v in (raw or {}).items():
                     if isinstance(v, dict) and "params" in v:
                         data[k] = v
-                    elif isinstance(v, dict):          # saved by build 53: {ratingKey: params}, no server
-                        data[f":{k}"] = {"params": v, "seq": 0, "server": ""}
+                    # Saved by build 53 ({ratingKey: params}): no server or order recorded, so it can't be
+                    # trusted not to be older than what Plex has, or to belong to this server. Dropped.
                 self._pending_data = data
         return self._pending_data
 
@@ -706,7 +706,7 @@ class PlexClient:
         try:
             sid = self._server_id()
             with self._plock:
-                todo = [(k, e) for k, e in self._pending.items() if e.get("server", "") in (sid, "")]
+                todo = [(k, e) for k, e in self._pending.items() if sid and e.get("server") == sid]
             for k, e in todo:
                 pkey = self._pkey(e["params"]["ratingKey"])
                 with self._item_lock(pkey):

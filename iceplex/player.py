@@ -1464,33 +1464,38 @@ class PlayerPage(QWidget):
                 self.stopped_at.emit(item.key, t / d)
         self.closed.emit()
 
-    def shutdown(self):
-        """App is closing."""
-        if self.active:
+    def begin_shutdown(self):
+        """App is closing, step 1 (on the window thread, no waiting): stop everything that could still run,
+        save the spot on disk, and start sending it to the server in the background. Returns that thread."""
+        self.closing = True
+        for name in ("poll", "report_timer", "retry_timer", "hide_timer", "device_timer", "stall_timer",
+                     "test_timer", "click_timer"):
+            t = getattr(self, name, None)
+            if t is not None:
+                t.stop()
+        th = None
+        if self.active and self.item:
+            import threading
             item, t, d = self.item, self.cur, self.dur
-            if item:
-                # Save the spot on disk first (sent next launch if need be), then give the server at most 3 s,
-                # off the window thread, so a bad connection can't hold up closing.
-                import threading
-                c = self.ctx.client
-                try:
-                    c.save_spot(item, int(t * 1000), int(d * 1000))
-                except Exception:  # noqa: BLE001
-                    pass
-                th = threading.Thread(target=lambda: c.report_timeline(item, "stopped", int(t * 1000), int(d * 1000)),
-                                      daemon=True)
-                th.start()
-                # The window disappears right away; the last few seconds only pass in the background (the
-                # spot is already saved on disk if the server doesn't answer in time).
-                try:
-                    self.window().hide()
-                    QApplication.processEvents()
-                except Exception:  # noqa: BLE001
-                    pass
-                th.join(3.0)
+            c = self.ctx.client
+            try:
+                c.save_spot(item, int(t * 1000), int(d * 1000))     # sent next launch if the server doesn't answer
+            except Exception:  # noqa: BLE001
+                pass
+            th = threading.Thread(target=lambda: c.report_timeline(item, "stopped", int(t * 1000), int(d * 1000)),
+                                  daemon=True)
+            th.start()
         self.active = False
+        return th
+
+    def finish_shutdown(self):
+        """App is closing, step 2: once the send finished (or 3 s passed)."""
         log.info("App closing")
         self.video.shutdown()
+
+    def shutdown(self):
+        self.begin_shutdown()
+        self.finish_shutdown()
 
     def _fatal(self, msg: str):
         log.warn("ERROR shown: " + msg.replace("\n", " "))
@@ -2249,11 +2254,12 @@ class PlayerPage(QWidget):
             self._dev_ms_max = 0.0
             self._dev_ms_n = 0
 
-    def _prop(self, name, default=None):
+    def _prop(self, name, default=None, fresh=False):
         """Player status. Asking mpv directly makes the window wait until mpv's core is free — the log showed
         that wait reaching 120-250 ms (frozen picture, dropped frames). With asyncProps on, mpv sends each
         value as it changes (on its own thread) and this just reads the latest one."""
-        if not getattr(self, "_async", self.ctx.settings["asyncProps"]):
+        if fresh or not getattr(self, "_async", self.ctx.settings["asyncProps"]):
+            # fresh: a menu you just opened needs the value now (a one-off read on a click, not every tick)
             try:
                 v = self.video.mpv._get_property(name)
                 return default if v is None else v
@@ -2465,7 +2471,7 @@ class PlayerPage(QWidget):
         self.fs_btn.setIcon(theme.icon("unfullscreen" if fs else "fullscreen", "white", 22))
 
     def _show_tracks(self):
-        tracks = self._prop("track-list", []) or []
+        tracks = self._prop("track-list", [], fresh=True) or []
         menu = QMenu(self)
         audio = [t for t in tracks if t.get("type") == "audio"]
         subs = [t for t in tracks if t.get("type") == "sub"]

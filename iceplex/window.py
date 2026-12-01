@@ -490,9 +490,30 @@ class MainWindow(QMainWindow):
             self.show()
 
     def closeEvent(self, e):
+        if getattr(self, "_close_done", False):
+            super().closeEvent(e)
+            return
+        e.ignore()                       # finish closing below, without ever blocking the window thread
+        if getattr(self, "_closing", False):
+            return
+        self._closing = True
         if not self.isFullScreen():
             self.ctx.settings["maximized"] = self.isMaximized()
             if not self.isMaximized():
                 self.ctx.settings["geometry"] = bytes(self.saveGeometry().toBase64()).decode()
-        self.player.shutdown()
-        super().closeEvent(e)
+        th = self.player.begin_shutdown()
+        self.hide()
+        import time
+        deadline = time.monotonic() + 3.0
+
+        def check():
+            if th is not None and th.is_alive() and time.monotonic() < deadline:
+                return
+            self._close_timer.stop()
+            self.player.finish_shutdown()
+            self._close_done = True
+            from PySide6.QtWidgets import QApplication
+            QApplication.quit()
+        self._close_timer = QTimer(self)
+        self._close_timer.timeout.connect(check)
+        self._close_timer.start(100)
