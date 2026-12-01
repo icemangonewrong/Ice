@@ -600,16 +600,17 @@ _B52 = {"videoSync": "audio", "reportSwap": False, "blockForTarget": True, "btBu
         "asyncProps": False}
 # The automatic test: each step adds one change to the one before it (except the first two), so the log shows
 # what each change did. Simpler steps win ties.
+_NEW = dict(_B52, asyncProps=True, blockForTarget=False, btBuffer=True)
+# Old and new take turns (twice each) so a calm or busy stretch of the movie can't decide it. Screen-timed video and
+# frame reports are left out: they never helped, and switching frame reports off mid-video made mpv drop most frames.
 TEST_STEPS = [
-    ("Build 52 (as it was)", dict(_B52)),
-    ("Window never waits on player status", dict(_B52, asyncProps=True)),
-    ("+ no waiting for frame time", dict(_B52, asyncProps=True, blockForTarget=False)),
-    ("+ Bluetooth sound buffer", dict(_B52, asyncProps=True, blockForTarget=False, btBuffer=True)),
-    ("+ screen-timed video", dict(_B52, asyncProps=True, blockForTarget=False, btBuffer=True, reportSwap=True,
-                                  videoSync="display-resample")),
+    ("Build 52", dict(_B52)),
+    ("New", dict(_NEW)),
+    ("Build 52", dict(_B52)),
+    ("New", dict(_NEW)),
 ]
 TEST_SETTLE = 6      # seconds of playing before each step is measured (settings settle in)
-TEST_MEASURE = 60    # seconds measured per step
+TEST_MEASURE = 90    # seconds measured per step
 
 
 class PlayerPage(QWidget):
@@ -722,7 +723,7 @@ class PlayerPage(QWidget):
         self.test_btn.setText("Test")
         self.test_btn.setCursor(Qt.PointingHandCursor)
         self.test_btn.setFocusPolicy(Qt.NoFocus)
-        self.test_btn.setToolTip("Smoothness test (T): tries 5 playback setups for about a minute each and keeps the best")
+        self.test_btn.setToolTip("Smoothness test (T): Build 52 vs new, taking turns, about 6½ minutes and keeps the best")
         self.test_btn.setStyleSheet("QToolButton { color: white; font-weight: 600; border: 1px solid rgba(255,255,255,0.5);"
                                     " border-radius: 12px; padding: 4px 12px; }"
                                     "QToolButton:hover { background: rgba(255,255,255,0.14); }")
@@ -1781,14 +1782,20 @@ class PlayerPage(QWidget):
 
     def _finish_smooth_test(self):
         t = self._test
-        best = min(range(len(t["results"])), key=lambda i: (t["results"][i][3], i))
-        name, sw, d, score = t["results"][best]
+        totals = {}
+        for n, sw_, r, sc in t["results"]:
+            tot = totals.setdefault(n, {"sw": sw_, "score": 0, "dropped": 0, "delayed": 0, "underruns": 0, "big": 0})
+            tot["score"] += sc
+            for k in ("dropped", "delayed", "underruns", "big"):
+                tot[k] += r[k]
+        name = min(totals, key=lambda n: (totals[n]["score"], list(totals).index(n)))   # tie: Build 52
+        sw = totals[name]["sw"]
         for k, v in sw.items():
             self.ctx.settings[k] = v
         self._apply_switches(sw)
-        lines = [f"{'→ ' if i == best else '   '}{n}: {r['dropped']} dropped, {r['delayed']} late, "
+        lines = [f"{'→ ' if n == name else '   '}{n} (3 min total): {r['dropped']} dropped, {r['delayed']} late, "
                  f"{r['underruns']} sound gaps, {r['big']} freezes"
-                 for i, (n, _, r, _) in enumerate(t["results"])]
+                 for n, r in totals.items()]
         log.info("=== SMOOTHNESS TEST done. Kept: " + name + "\n" + "\n".join(lines))
         self._test = None
         self._test_label("Smoothness test done — kept the smoothest:  " + name + "\n\n" + "\n".join(lines)
@@ -2533,7 +2540,7 @@ class PlayerPage(QWidget):
         if self._user_picked_sub or not self.file_loaded:
             return
         try:
-            if self.video.mpv["sid"] not in (False, None, "no"):
+            if self._prop("sid", "no") not in (False, None, "no"):     # not a direct read: those freeze the window
                 self.video.mpv["sid"] = "no"
         except Exception:
             pass
