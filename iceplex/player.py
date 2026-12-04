@@ -1060,6 +1060,18 @@ class PlayerPage(QWidget):
                 target = client.next_episode(target.key)
                 if not target:
                     raise Exception("No episodes found.")
+            from .downloads import manager as _downloads
+            if _downloads.local_file(target.key):
+                # Downloaded: play from the PC right away with the saved details and resume spot (Plex may be
+                # out of reach); the latest resume spot from Plex is used only if it answers within 3 s.
+                saved = _downloads.item_of(_downloads.entry(target.key))
+                box = {}
+                import threading as _th
+                th = _th.Thread(target=lambda: box.update(v=client.metadata(target.key)), daemon=True)
+                th.start()
+                th.join(3.0)
+                fresh = box.get("v")
+                return fresh or saved
             # Always the latest details: the list this came from may be minutes old, and its resume point with it.
             try:
                 target = client.metadata(target.key) or target
@@ -1081,7 +1093,8 @@ class PlayerPage(QWidget):
     def _load(self, item: Item, from_start: bool):
         if not self.active:
             return
-        url = self.ctx.client.direct_url(item)
+        from .downloads import manager as _downloads
+        url = self.ctx.client.direct_url(item) or _downloads.local_file(item.key)
         if not url:
             self._fatal("Couldn't find the file for this video.")
             return

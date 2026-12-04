@@ -237,16 +237,38 @@ class Manager(QObject):
         print(f"Download: {'carrying on with' if have else 'starting'} {self.describe(e)}"
               + (f" from {size_str(have)}" if have else ""))
         try:
-            headers = {"Range": f"bytes={have}-"} if have else {}
+            headers = {}
+            if have:
+                headers["Range"] = f"bytes={have}-"
+                # Only carry on if it's still the same file; if Plex has a different one now, it sends the whole
+                # new file instead and the download starts over (no mixing old and new bytes).
+                if e.get("validator"):
+                    headers["If-Range"] = e["validator"]
             with requests.get(url, headers=headers, stream=True, timeout=(15, 60)) as r:
-                if have and r.status_code == 200:
-                    have = 0                      # server sent the whole file: start over
+                if r.status_code == 200:
+                    if have:
+                        print(f"Download: {self.describe(e)} changed on the server or can't resume; starting over")
+                    have = 0                      # whole file from the start
                 elif have and r.status_code == 206:
                     from .prefetch import check_range
-                    if not check_range(r.headers.get("Content-Range", ""), have, max(total - 1, have), total or None):
+                    cr = r.headers.get("Content-Range", "")
+                    rng = check_range(cr, have, (total - 1) if total else (1 << 62), total or None)
+                    if not rng:
                         return False, "Server sent the wrong part"
+                    if not total:
+                        import re as _re
+                        m = _re.search(r"/(\d+)\s*$", cr)
+                        if m:
+                            total = int(m.group(1))
+                            e["size"] = total
                 elif r.status_code not in (200, 206):
                     return False, f"Plex answered {r.status_code}"
+                if have == 0:
+                    v = r.headers.get("ETag") or r.headers.get("Last-Modified")
+                    if v and not v.startswith("W/"):
+                        e["validator"] = v    # remembered for resuming
+                    elif "validator" in e:
+                        del e["validator"]
                 if not total:
                     total = int(r.headers.get("Content-Length") or 0) + have
                     e["size"] = total
