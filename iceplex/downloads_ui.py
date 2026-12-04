@@ -30,6 +30,20 @@ def _ask(parent, title: str, text: str, yes: str) -> bool:
     return box.clickedButton() is ok
 
 
+def _failed_menu(parent, e: dict):
+    box = QMessageBox(parent)
+    box.setWindowTitle("Download failed")
+    box.setText(f"{manager.describe(e)}\n\n{e.get('note') or 'The download failed.'}")
+    again = box.addButton("Try again", QMessageBox.AcceptRole)
+    rm = box.addButton("Remove", QMessageBox.DestructiveRole)
+    box.addButton("Cancel", QMessageBox.RejectRole)
+    box.exec()
+    if box.clickedButton() is again:
+        manager.retry(e["key"])
+    elif box.clickedButton() is rm:
+        manager.remove(e["key"])
+
+
 class DownloadButton(QPushButton):
     """The download arrow for one video: asks first, then shows waiting / progress / done.
     wide=True: a labelled button for info pages; otherwise a small icon for episode rows."""
@@ -57,6 +71,8 @@ class DownloadButton(QPushButton):
                 text, icon = f"Downloading {pct}%", f"{pct}%"
             elif st == "queued":
                 text, icon = (e.get("note") or "Waiting to download"), "⏱"
+            elif st == "failed":
+                text, icon = "Download failed", "!"
             else:
                 text, icon = f"⬇  Download{f' ({size_str(int(size))})' if size else ''}", "⬇"
             self.setText(text if self.wide else icon)
@@ -90,6 +106,8 @@ class DownloadButton(QPushButton):
         elif st == "done":
             if _ask(self, "Downloaded", f"{name} is downloaded to this PC.", "Delete download"):
                 manager.remove(self.item.key)
+        elif st == "failed":
+            _failed_menu(self, e)
         else:
             if _ask(self, "Download", f"{name}\n\n{'Downloading now.' if st == 'downloading' else 'Waiting its turn.'}",
                     "Cancel download"):
@@ -268,6 +286,12 @@ class DownloadsPage(ScrollPage):
         col.addStretch()
         h.addLayout(col, 1)
         key = e["key"]
+        if st == "failed":
+            again = QToolButton()
+            again.setText("Try again")
+            again.setCursor(Qt.PointingHandCursor)
+            again.clicked.connect(lambda: manager.retry(key))
+            h.addWidget(again)
         if st != "done":
             for txt, step, off in (("▲", -1, first), ("▼", 1, last)):
                 b = QToolButton()

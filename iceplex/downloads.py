@@ -152,7 +152,7 @@ class Manager(QObject):
     def retry(self, key: str):
         e = self.entry(key)
         if e:
-            e.update(state="queued", note="")
+            e.update(state="queued", note="", fail_pos=None, fail_count=0)
             self._save()
             self.changed.emit()
             self._wake.set()
@@ -214,11 +214,24 @@ class Manager(QObject):
                         print(f"Download: done {self.describe(e)}")
                     elif note == "cancelled":
                         pass
+                    elif note.startswith("broke off"):
+                        # Plex answered but the file stops at the same spot again and again: damaged on the server
+                        # (missing articles). After 5 times it's marked failed so it doesn't hold up the line.
+                        pos = e.get("received") or 0
+                        if e.get("fail_pos") is not None and abs(e["fail_pos"] - pos) < 4_000_000:
+                            e["fail_count"] = e.get("fail_count", 1) + 1
+                        else:
+                            e["fail_pos"], e["fail_count"] = pos, 1
+                        if e["fail_count"] >= 5:
+                            e.update(state="failed", note=f"Failed – file damaged on the server ({note})")
+                            print(f"Download: {self.describe(e)} keeps stopping at {size_str(pos)}; marked damaged, next in line")
+                        else:
+                            e.update(state="queued", note="Plex had a problem with this file; trying again")
                     else:
                         e.update(state="queued", note=note)
                 self._save()
             self.changed.emit()
-            if still and not ok and note != "cancelled":
+            if still and not ok and note != "cancelled" and e.get("state") != "failed":
                 print(f"Download: interrupted {self.describe(e)} ({note}); trying again in {RETRY_SECS} s")
                 self._wake.wait(RETRY_SECS)
                 self._wake.clear()
@@ -244,7 +257,11 @@ class Manager(QObject):
                 # new file instead and the download starts over (no mixing old and new bytes).
                 if e.get("validator"):
                     headers["If-Range"] = e["validator"]
+            e["_answered"] = False
             with requests.get(url, headers=headers, stream=True, timeout=(15, 60)) as r:
+                e["_answered"] = True       # Plex answered: a break from here on isn't lost service
+                if r.status_code >= 500:
+                    return False, f"broke off at {size_str(have)} (Plex answered {r.status_code})"
                 if r.status_code == 200:
                     if have:
                         print(f"Download: {self.describe(e)} changed on the server or can't resume; starting over")
@@ -284,10 +301,14 @@ class Manager(QObject):
                         if now - last > 0.5:
                             last = now
                             self.progress.emit(e["key"], have, total)
+        except (requests.ConnectionError, requests.Timeout, requests.exceptions.ChunkedEncodingError) as ex:
+            if e.get("_answered"):
+                return False, f"broke off at {size_str(have)} ({type(ex).__name__})"
+            return False, f"Waiting for a connection ({type(ex).__name__})"
         except (requests.RequestException, OSError) as ex:
             return False, f"Waiting for a connection ({type(ex).__name__})"
         if total and have < total:
-            return False, "Waiting for a connection (ended early)"
+            return False, f"broke off at {size_str(have)} (ended early)"
         try:
             os.replace(part, final)
         except OSError as ex:
