@@ -1242,6 +1242,8 @@ class PlayableDetailPage(DetailBase):
             fs.clicked.connect(lambda: self.ctx.play(d, from_start=True))
             row.addWidget(fs)
         row.addWidget(self.watched_button(d))
+        from .downloads_ui import DownloadButton
+        row.addWidget(DownloadButton(d))
         if in_progress:
             row.addSpacing(16)
             bar = QProgressBar()
@@ -1346,6 +1348,11 @@ class ShowDetailPage(DetailBase):
             row.addWidget(label(nxt.title, "Muted"))
             row.addSpacing(8)
         row.addWidget(self.watched_button(d))
+        from .downloads_ui import DownloadAllButton
+        show_key = self.item.key
+        client = self.ctx.client
+        row.addWidget(DownloadAllButton("Download all episodes",
+                                        lambda: client._items(client.get(f"/library/metadata/{show_key}/allLeaves")), d))
         row.addStretch()
         wrap = QWidget()
         wrap.setLayout(row)
@@ -1393,7 +1400,11 @@ class SeasonDetailPage(DetailBase):
                              top_opens=d.show_item()))
         row = QHBoxLayout()
         row.setContentsMargins(32, 0, 32, 0)
+        row.setSpacing(12)
         row.addWidget(self.watched_button(d))
+        from .downloads_ui import DownloadAllButton
+        season_eps = list(eps)
+        row.addWidget(DownloadAllButton(f"Download {d.title or 'season'}", lambda: season_eps))
         row.addStretch()
         wrap = QWidget()
         wrap.setLayout(row)
@@ -1487,6 +1498,8 @@ class SeasonDetailPage(DetailBase):
             chk = QLabel()
             chk.setPixmap(theme.icon("check", theme.ORANGE, 26).pixmap(26, 26))
             h.addWidget(chk, 0, Qt.AlignTop)
+        from .downloads_ui import DownloadButton
+        h.addWidget(DownloadButton(ep, wide=False), 0, Qt.AlignTop)
         row.clicked.connect(lambda: self.ctx.open(ep))
         return row
 

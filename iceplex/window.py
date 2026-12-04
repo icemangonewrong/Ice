@@ -29,6 +29,8 @@ class Context(QObject):
         self.settings = Settings()
         from . import ratings
         ratings.setup(self)
+        from . import downloads
+        downloads.setup(self.client)
         from . import vstore
         vstore.set_limit(self.settings["videoStoreGB"] or 0)
         self.client = PlexClient(self.settings["clientIdentifier"])
@@ -114,6 +116,9 @@ class Context(QObject):
 
     def warm(self, item: Item):
         """Info page open: get the start of the video ready so Play starts at once."""
+        from .downloads import manager
+        if manager.local_file(item.key):
+            return          # plays from the PC's copy anyway
         try:
             self.window.player.warm(item)
         except Exception as e:  # noqa: BLE001
@@ -142,8 +147,8 @@ class NavButton(QPushButton):
 
 class MainWindow(QMainWindow):
     TABS = [("Home", "home"), ("Discover", "compass"), ("Requests", "requests"), ("Libraries", "grid"),
-            ("Search", "search"), ("Settings", "gear")]
-    REQUESTS, LIBRARIES, SEARCH, SETTINGS = 2, 3, 4, 5
+            ("Downloads", "download"), ("Search", "search"), ("Settings", "gear")]
+    REQUESTS, LIBRARIES, DOWNLOADS, SEARCH, SETTINGS = 2, 3, 4, 5, 6
 
     def __init__(self):
         super().__init__()
@@ -299,7 +304,8 @@ class MainWindow(QMainWindow):
         self.nav_buttons[i].setChecked(True)
         if i not in self.tab_roots:
             from .discover import DiscoverPage, RequestsPage
-            page = [HomePage, DiscoverPage, RequestsPage, LibrariesPage, SearchPage, SettingsPage][i](self.ctx)
+            from .downloads_ui import DownloadsPage
+            page = [HomePage, DiscoverPage, RequestsPage, LibrariesPage, DownloadsPage, SearchPage, SettingsPage][i](self.ctx)
             self.tab_roots[i] = page
             self.stack.addWidget(page)
         elif i == 0:

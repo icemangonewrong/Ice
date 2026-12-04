@@ -1,0 +1,288 @@
+"""Downloads (like Plex's): videos kept on this PC so they play with no connection.
+
+One download at a time, in exactly the order you add them (reorder in the Downloads page). A dropped
+connection waits 30 s and carries on from the byte where it stopped. Anything downloaded always plays from the
+PC's copy, wherever in Ice you press Play.
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import threading
+import time
+from pathlib import Path
+from typing import Optional
+
+import requests
+from PySide6.QtCore import QObject, Signal
+
+from .config import cache_dir
+from .plex import Item
+
+CHUNK = 1 << 20
+RETRY_SECS = 30
+
+
+def folder() -> Path:
+    d = Path(os.environ.get("ICE_DOWNLOADS") or cache_dir().parent / "Downloads")
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def size_str(n: int) -> str:
+    n = float(n or 0)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1000 or unit == "TB":
+            return f"{n:.0f} {unit}" if unit in ("B", "KB", "MB") else f"{n:.1f} {unit}"
+        n /= 1000
+    return ""
+
+
+class Manager(QObject):
+    changed = Signal()                 # something added / removed / finished / reordered
+    progress = Signal(str, int, int)   # key, bytes so far, total
+
+    def __init__(self):
+        super().__init__()
+        self.client = None
+        self._lock = threading.RLock()
+        self._wake = threading.Event()
+        self._cancel: set[str] = set()
+        self.current: Optional[str] = None
+        self.entries: list[dict] = []
+        try:
+            self.entries = json.loads((folder() / "downloads.json").read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            self.entries = []
+        for e in self.entries:
+            if e.get("state") == "downloading":
+                e["state"] = "queued"
+            if e.get("state") == "done" and not self.path(e).exists():
+                e.update(state="queued", received=0)
+        threading.Thread(target=self._run, daemon=True, name="downloads").start()
+
+    # -- asking ------------------------------------------------------------------------------
+    def path(self, e: dict) -> Path:
+        return folder() / f"{e['key']}.{e.get('ext') or 'mkv'}"
+
+    def entry(self, key: str) -> Optional[dict]:
+        with self._lock:
+            return next((e for e in self.entries if e["key"] == key), None)
+
+    def local_file(self, key: str) -> Optional[str]:
+        e = self.entry(key)
+        if e and e.get("state") == "done":
+            p = self.path(e)
+            if p.exists():
+                return str(p)
+        return None
+
+    def used(self) -> int:
+        with self._lock:
+            return sum(e.get("size", 0) for e in self.entries if e.get("state") == "done")
+
+    def waiting(self) -> list[dict]:
+        with self._lock:
+            return [e for e in self.entries if e.get("state") != "done"]
+
+    # -- changing ----------------------------------------------------------------------------
+    def add(self, item: Item, show: Optional[Item] = None, quiet: bool = False):
+        part = item.part
+        if self.entry(item.key) or not part.get("key"):
+            return
+        d = dict(item.d)
+        d.pop("viewOffset", None)
+        e = {"key": item.key, "type": item.type or "movie", "title": item.title or "Video",
+             "show": item.get("grandparentTitle") or (show.title if show else None),
+             "show_key": str(item.get("grandparentRatingKey") or (show.key if show else "") or ""),
+             "season": item.get("parentIndex"), "episode": item.get("index"),
+             "size": int(part.get("size") or 0), "ext": (part.get("container") or item.media.get("container") or "mkv"),
+             "state": "queued", "received": 0, "note": "", "added": time.time(), "item": d,
+             "offset": item.offset_ms}
+        with self._lock:
+            self.entries.append(e)
+            self._save()
+        if not quiet:
+            print(f"Download: added {self.describe(e)}")
+            self.changed.emit()
+        self._wake.set()
+
+    def add_all(self, items: list[Item], show: Optional[Item] = None):
+        for it in items:
+            self.add(it, show, quiet=True)
+        print(f"Download: added {len(items)} episode(s) in episode order")
+        self.changed.emit()
+
+    def remove(self, key: str):
+        with self._lock:
+            e = self.entry(key)
+            if not e:
+                return
+            self.entries.remove(e)
+            self._save()
+            if self.current == key:
+                self._cancel.add(key)
+        for p in (self.path(e), self.path(e).with_suffix(self.path(e).suffix + ".part")):
+            try:
+                p.unlink()
+            except OSError:
+                pass
+        print(f"Download: removed {self.describe(e)}")
+        self.changed.emit()
+        self._wake.set()
+
+    def remove_all(self):
+        for e in list(self.entries):
+            self.remove(e["key"])
+
+    def move(self, key: str, step: int):
+        """Moves one waiting video up (-1) or down (+1) in the line."""
+        with self._lock:
+            waiting = [e for e in self.entries if e.get("state") != "done"]
+            done = [e for e in self.entries if e.get("state") == "done"]
+            i = next((n for n, e in enumerate(waiting) if e["key"] == key), None)
+            if i is None or not 0 <= i + step < len(waiting):
+                return
+            waiting[i], waiting[i + step] = waiting[i + step], waiting[i]
+            self.entries = done + waiting
+            self._save()
+        self.changed.emit()
+
+    def retry(self, key: str):
+        e = self.entry(key)
+        if e:
+            e.update(state="queued", note="")
+            self._save()
+            self.changed.emit()
+            self._wake.set()
+
+    def note_progress(self, key: str, offset_ms: int):
+        e = self.entry(key)
+        if e:
+            e["offset"] = offset_ms
+            self._save()
+
+    def item_of(self, e: dict) -> Item:
+        d = dict(e.get("item") or {})
+        if e.get("offset"):
+            d["viewOffset"] = e["offset"]
+        return Item(d)
+
+    @staticmethod
+    def describe(e: dict) -> str:
+        if e.get("type") == "episode":
+            return f"{e.get('show') or ''} S{e.get('season') or 0}E{e.get('episode') or 0} {e.get('title')}"
+        return e.get("title") or e.get("key")
+
+    def _save(self):
+        with self._lock:
+            data = json.dumps(self.entries)
+        f = folder() / "downloads.json"
+        tmp = f.with_name(f"downloads.{os.getpid()}.tmp")
+        try:
+            tmp.write_text(data, encoding="utf-8")
+            os.replace(tmp, f)
+        except OSError:
+            pass
+
+    # -- the downloading thread ---------------------------------------------------------------
+    def _run(self):
+        while True:
+            e = None
+            with self._lock:
+                e = next((x for x in self.entries if x.get("state") == "queued"), None)
+                if e and self.client and self.client.server:
+                    e["state"] = "downloading"
+                    e["note"] = ""
+                    self.current = e["key"]
+                    self._cancel.discard(e["key"])
+                else:
+                    e = None
+            if not e:
+                self._wake.wait(5)
+                self._wake.clear()
+                continue
+            self.changed.emit()
+            ok, note = self._download(e)
+            with self._lock:
+                self.current = None
+                still = e in self.entries
+                if still:
+                    if ok:
+                        e.update(state="done", received=e["size"], note="")
+                        print(f"Download: done {self.describe(e)}")
+                    elif note == "cancelled":
+                        pass
+                    else:
+                        e.update(state="queued", note=note)
+                self._save()
+            self.changed.emit()
+            if still and not ok and note != "cancelled":
+                print(f"Download: interrupted {self.describe(e)} ({note}); trying again in {RETRY_SECS} s")
+                self._wake.wait(RETRY_SECS)
+                self._wake.clear()
+
+    def _download(self, e: dict) -> tuple[bool, str]:
+        final = self.path(e)
+        part = final.with_suffix(final.suffix + ".part")
+        url = self.client.direct_url(Item(e["item"]))
+        if not url:
+            return False, "No server"
+        have = part.stat().st_size if part.exists() else 0
+        total = e.get("size") or 0
+        if total and have >= total:
+            os.replace(part, final)
+            return True, ""
+        print(f"Download: {'carrying on with' if have else 'starting'} {self.describe(e)}"
+              + (f" from {size_str(have)}" if have else ""))
+        try:
+            headers = {"Range": f"bytes={have}-"} if have else {}
+            with requests.get(url, headers=headers, stream=True, timeout=(15, 60)) as r:
+                if have and r.status_code == 200:
+                    have = 0                      # server sent the whole file: start over
+                elif have and r.status_code == 206:
+                    from .prefetch import check_range
+                    if not check_range(r.headers.get("Content-Range", ""), have, max(total - 1, have), total or None):
+                        return False, "Server sent the wrong part"
+                elif r.status_code not in (200, 206):
+                    return False, f"Plex answered {r.status_code}"
+                if not total:
+                    total = int(r.headers.get("Content-Length") or 0) + have
+                    e["size"] = total
+                last = 0.0
+                with open(part, "ab" if have else "wb") as f:
+                    for chunk in r.iter_content(CHUNK):
+                        if e["key"] in self._cancel:
+                            return False, "cancelled"
+                        f.write(chunk)
+                        have += len(chunk)
+                        e["received"] = have
+                        now = time.monotonic()
+                        if now - last > 0.5:
+                            last = now
+                            self.progress.emit(e["key"], have, total)
+        except (requests.RequestException, OSError) as ex:
+            return False, f"Waiting for a connection ({type(ex).__name__})"
+        if total and have < total:
+            return False, "Waiting for a connection (ended early)"
+        try:
+            os.replace(part, final)
+        except OSError as ex:
+            return False, f"Couldn't save ({ex})"
+        return True, ""
+
+
+manager = Manager()
+
+
+def setup(client):
+    manager.client = client
+    manager._wake.set()
+
+
+def free_space() -> int:
+    try:
+        return shutil.disk_usage(folder()).free
+    except OSError:
+        return 0

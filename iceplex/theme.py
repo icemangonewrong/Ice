@@ -414,6 +414,13 @@ def _draw(name: str, p: QPainter, s: float, color: str):
         p.setPen(Qt.NoPen)
         p.setBrush(c)
         p.drawPath(path)
+    elif name == "download":
+        p.setPen(_pen(color, lw * 0.85))
+        p.setBrush(Qt.NoBrush)
+        p.drawLine(QPointF(s * .5, s * .18), QPointF(s * .5, s * .62))
+        p.drawLine(QPointF(s * .32, s * .46), QPointF(s * .5, s * .64))
+        p.drawLine(QPointF(s * .68, s * .46), QPointF(s * .5, s * .64))
+        p.drawLine(QPointF(s * .22, s * .80), QPointF(s * .78, s * .80))
     elif name == "check":
         p.setPen(_pen(color, lw))
         p.drawLine(QPointF(s * .22, s * .52), QPointF(s * .42, s * .72))

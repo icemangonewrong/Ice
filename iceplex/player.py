@@ -1257,6 +1257,23 @@ class PlayerPage(QWidget):
         self.file_loaded = False
         self._opened_at = time.monotonic()
         url = self.ctx.client.direct_url(self.item)
+        from .downloads import manager as _downloads
+        dl = _downloads.local_file(self.item.key)
+        if dl:
+            # Downloaded: always the copy on this PC (no server, no relay).
+            opts = {"start": f"{at:.3f}"} if at > 1 else {}
+            opts["sid"] = self._reopen_sid()
+            log.info(f"open the downloaded copy at {time_str(at)}")
+            self._apply_switches({k: self.ctx.settings[k] for k in SWITCH_KEYS}, reload_audio=False)
+            keep_paused = direct and bool(getattr(self, "user_paused", False))
+            m.loadfile(dl, **opts)
+            m.pause = keep_paused
+            if keep_paused:
+                self._set_play_icon(False)
+            else:
+                self.user_paused = False
+                self._set_play_icon(True)
+            return
         p = self.preload
         if not (p and p.key == self.item.key):
             p = prefetch.find(self.item.key)    # warmed up from its info page
@@ -1462,6 +1479,8 @@ class PlayerPage(QWidget):
             run_bg(report, lambda _: self.ctx.data_changed.emit())
             if d:
                 self.stopped_at.emit(item.key, t / d)
+                from .downloads import manager as _downloads
+                _downloads.note_progress(item.key, 0 if t / d > 0.9 else int(t * 1000))
         self.closed.emit()
 
     def begin_shutdown(self):
