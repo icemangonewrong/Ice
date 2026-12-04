@@ -29,14 +29,14 @@ class Context(QObject):
         self.settings = Settings()
         from . import ratings
         ratings.setup(self)
-        from . import downloads
-        downloads.setup(self.client)
         from . import vstore
         vstore.set_limit(self.settings["videoStoreGB"] or 0)
         self.client = PlexClient(self.settings["clientIdentifier"])
         self.client.token = self.settings["token"]
         self.client.server = self.settings["server"]
         self.client.on_server_changed = lambda s: self.settings.__setitem__("server", s)
+        from . import downloads
+        downloads.setup(self.client)
         from . import vstore
         from .util import run_bg as _run_bg
         vstore.server_id = lambda: (self.client.server or {}).get("clientIdentifier", "")
