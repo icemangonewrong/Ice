@@ -42,9 +42,10 @@ def _apply_mpv_options(m):
     opts = {
         "hwdec": "auto-safe",
         "cache": "yes",
-        "cache-on-disk": "yes",
-        "demuxer-cache-dir": str(cache_dir() / "stream"),
-        "demuxer-max-back-bytes": "300MiB",
+        # Look-ahead kept in memory, like plain mpv. Writing it to a file on disk (builds up to 66)
+        # stalled playback now and then: sound gaps and dropped frames on the desktop.
+        "cache-on-disk": "no",
+        "demuxer-max-back-bytes": "150MiB",
         "cache-pause-initial": "no",
         "cache-pause-wait": "2",
         "network-timeout": "20",
@@ -59,12 +60,40 @@ def _apply_mpv_options(m):
         # much faster on big files. Seeks you make yourself are still exact (see seek()).
         "hr-seek": "no",
     }
-    os.makedirs(opts["demuxer-cache-dir"], exist_ok=True)
     for k, v in opts.items():
         try:
             m[k] = v
         except Exception as e:  # noqa: BLE001  (older mpv may lack an option; skip it)
             print(f"mpv option {k} not set: {e}")
+
+
+def ram_cap() -> int:
+    """Most memory the look-ahead may use: a quarter of the free RAM, 2 GiB at most."""
+    cap = 2 * 1024 ** 3
+    try:
+        if sys.platform == "win32":
+            import ctypes
+
+            class MS(ctypes.Structure):
+                _fields_ = [("len", ctypes.c_ulong), ("load", ctypes.c_ulong),
+                            ("total", ctypes.c_ulonglong), ("avail", ctypes.c_ulonglong),
+                            ("tpage", ctypes.c_ulonglong), ("apage", ctypes.c_ulonglong),
+                            ("tvirt", ctypes.c_ulonglong), ("avirt", ctypes.c_ulonglong),
+                            ("ext", ctypes.c_ulonglong)]
+            ms = MS()
+            ms.len = ctypes.sizeof(MS)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(ms)):
+                cap = min(cap, ms.avail // 4)
+        else:
+            cap = min(cap, os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") // 4)
+    except Exception:
+        pass
+    return max(cap, 150_000_000)
+
+
+def clear_old_stream_cache():
+    """Builds up to 66 kept the look-ahead in %LOCALAPPDATA%\\Ice\\stream; remove what is left."""
+    shutil.rmtree(str(cache_dir() / "stream"), ignore_errors=True)
 
 
 def _log_end(event, reason):
@@ -1462,12 +1491,7 @@ class PlayerPage(QWidget):
         else:
             bps = 2_500_000
         want = int(bps * secs * 1.2)
-        try:
-            free = shutil.disk_usage(str(cache_dir())).free
-            want = min(want, max(free - 2_000_000_000, 150_000_000))
-        except Exception:
-            pass
-        want = max(min(want, 12_000_000_000), 150_000_000)
+        want = max(min(want, ram_cap()), 150_000_000)
         self.readahead = secs
         m = self.video.mpv
         for k, v in (("demuxer-max-bytes", str(want)), ("demuxer-readahead-secs", str(secs)),
@@ -1658,7 +1682,7 @@ class PlayerPage(QWidget):
             cur_max = int(m["demuxer-max-bytes"] or 0)
         except Exception:
             cur_max = 0
-        need = int(bps * want * 1.2)
+        need = min(int(bps * want * 1.2), ram_cap())
         if need > cur_max:
             try:
                 m["demuxer-max-bytes"] = str(need)

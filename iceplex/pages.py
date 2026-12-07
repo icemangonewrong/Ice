@@ -722,8 +722,9 @@ class SettingsPage(ScrollPage):
             self.body.addWidget(cb)
 
         self.section("Buffering", "How much video to download ahead so playback keeps going through a weak or "
-                                  "dropped connection (like a phone hotspot on the road). It's kept on disk, not "
-                                  "in memory. It also keeps loading while paused, so you can pause and let it fill.")
+                                  "dropped connection (like a phone hotspot on the road). It's kept in memory, like "
+                                  "plain mpv (up to 2 GB, less if the PC is short on free memory). It also keeps "
+                                  "loading while paused, so you can pause and let it fill.")
         combo = NoWheelCombo()
         for m in BUFFER_CHOICES:
             combo.addItem(f"{m} minutes", m)
