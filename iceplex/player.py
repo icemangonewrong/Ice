@@ -15,8 +15,9 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
 
-from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QAction, QActionGroup, QColor, QCursor, QFont, QIcon, QLinearGradient, QOpenGLContext, QPainter, QPen
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import (QAction, QActionGroup, QColor, QCursor, QFont, QIcon, QLinearGradient, QOpenGLContext, QPainter,
+                           QPen, QRegion)
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
 from PySide6.QtWidgets import (QApplication, QComboBox, QFrame, QHBoxLayout, QLabel, QListWidget, QListWidgetItem,
                                QMenu, QSlider, QToolButton, QVBoxLayout, QWidget, QPushButton)
@@ -37,6 +38,132 @@ END_ERROR = 4
 # mpv drawing into an OpenGL widget
 # ---------------------------------------------------------------------------
 
+def _apply_mpv_options(m):
+    opts = {
+        "hwdec": "auto-safe",
+        "cache": "yes",
+        "cache-on-disk": "yes",
+        "demuxer-cache-dir": str(cache_dir() / "stream"),
+        "demuxer-max-back-bytes": "300MiB",
+        "cache-pause-initial": "no",
+        "cache-pause-wait": "2",
+        "network-timeout": "20",
+        "stream-lavf-o": "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=30",
+        "user-agent": "Ice",
+        "sub-auto": "fuzzy",
+        "audio-file-auto": "no",
+        # English audio first, whatever the file marks as default (falls back to the default if none).
+        "alang": "en,eng,english",
+        "video-sync": "audio",
+        # Resume at the nearest keyframe instead of decoding forward to the exact second: starts
+        # much faster on big files. Seeks you make yourself are still exact (see seek()).
+        "hr-seek": "no",
+    }
+    os.makedirs(opts["demuxer-cache-dir"], exist_ok=True)
+    for k, v in opts.items():
+        try:
+            m[k] = v
+        except Exception as e:  # noqa: BLE001  (older mpv may lack an option; skip it)
+            print(f"mpv option {k} not set: {e}")
+
+
+def _log_end(event, reason):
+    log.info(f"mpv: file ended, reason {reason} ({ {0: 'end', 2: 'stopped', 3: 'quit', 4: 'ERROR', 5: 'replaced'}.get(reason, '?') })"
+             + (f", error {getattr(event.data, 'error', '')}" if reason == 4 else ""))
+
+
+def native_video_wanted(settings) -> bool:
+    """mpv's own Direct3D window (like Plex and plain mpv) unless Settings says the older in-window drawing."""
+    if os.environ.get("ICE_NATIVE") in ("0", "1"):
+        return os.environ["ICE_NATIVE"] == "1"
+    return sys.platform == "win32" and (settings["videoOutput"] or "direct3d") != "opengl"
+
+
+class NativeVideo(QWidget):
+    """A plain window that mpv draws into itself, with its own Direct3D output and frame timing, exactly like
+    plain mpv. Nothing in Ice ever waits on it or makes it wait: Dec 6 test, same file and PC, plain mpv
+    dropped 0 frames where the old in-window drawing dropped 15 in 3 minutes (each time the window's drawing
+    call stalled 200-300 ms, the sound underran too)."""
+    mpv_event = Signal(int, int)        # event id, end-file reason
+    mouse = Signal(str)                 # move / click / dbl / up / down, on the picture
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        locale.setlocale(locale.LC_NUMERIC, "C")
+        self.setAttribute(Qt.WA_NativeWindow)
+        self.setAttribute(Qt.WA_DontCreateNativeAncestors)
+        self.setAttribute(Qt.WA_PaintOnScreen)
+        self.setAttribute(Qt.WA_NoSystemBackground)
+        self.setAttribute(Qt.WA_OpaquePaintEvent)
+        self.setMouseTracking(True)
+        vo = os.environ.get("ICE_VO") or ("gpu-next,gpu,direct3d" if sys.platform == "win32" else "gpu-next,gpu,x11")
+        self.mpv = mpv.MPV(wid=str(int(self.winId())), vo=vo, keep_open="yes", idle="yes",
+                           force_window="yes", osc="no", osd_level="0", input_default_bindings="no",
+                           input_vo_keyboard="no", input_cursor="yes", cursor_autohide="no", ytdl="no",
+                           terminal="no", audio_client_name="Ice",
+                           log_handler=MpvWidget._mpv_log, loglevel="warn")
+        try:
+            log.info(f"player engine: {self.mpv.mpv_version} · drawing: mpv's own window ({vo})")
+        except Exception:  # noqa: BLE001
+            pass
+        _apply_mpv_options(self.mpv)
+        self.renderer = "mpv's own window"
+        # Kept so the rest of the player (and the smoothness test) can treat both kinds of video the same.
+        self.report_swap = False
+        self.block_target = False
+        self.swaps = 0
+        self.render_ms_max = 0.0
+        # While nothing is shown over the picture, the controls layer is off the screen, so the mouse is over
+        # mpv's own window: it passes moves, clicks and the wheel on as messages.
+        for key, what in (("MOUSE_MOVE", "move"), ("MBTN_LEFT", "click"), ("MBTN_LEFT_DBL", "dbl"),
+                          ("WHEEL_UP", "up"), ("WHEEL_DOWN", "down")):
+            try:
+                self.mpv.keybind(key, f"script-message ice-mouse {what}")
+            except Exception as e:  # noqa: BLE001
+                print("mpv keybind:", e)
+        self.mpv.register_message_handler("ice-mouse", self._mouse_msg)
+        self.mpv.register_event_callback(self._on_event)
+
+    def _mouse_msg(self, what=None, *_):
+        if isinstance(what, bytes):
+            what = what.decode("utf-8", "replace")
+        self.mouse.emit(what or "")
+
+    def paintEngine(self):
+        return None   # mpv paints this window, not Qt
+
+    def _on_event(self, event):
+        eid = event.event_id.value
+        if eid == mpv.MpvEventID.END_FILE:
+            reason = int(event.data.reason)
+            _log_end(event, reason)
+            self.mpv_event.emit(eid, reason)
+        elif eid in (mpv.MpvEventID.FILE_LOADED, mpv.MpvEventID.PLAYBACK_RESTART):
+            self.mpv_event.emit(eid, -1)
+
+    def shutdown(self):
+        self.mpv.terminate()
+
+
+class Overlay(QWidget):
+    """The see-through layer holding the player's controls, floating exactly over the video (a separate
+    window, because nothing can paint on top of mpv's Direct3D window). It never takes the keyboard (keys
+    keep going to the player) and catches every mouse event on the picture: its background is almost, not
+    fully, transparent."""
+
+    def __init__(self, owner: QWidget):
+        super().__init__(owner, Qt.Tool | Qt.FramelessWindowHint | Qt.WindowDoesNotAcceptFocus
+                         | Qt.NoDropShadowWindowHint)
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setAttribute(Qt.WA_ShowWithoutActivating)
+        self.setMouseTracking(True)
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.setCompositionMode(QPainter.CompositionMode_Source)
+        p.fillRect(self.rect(), QColor(0, 0, 0, 1))
+
+
 class MpvWidget(QOpenGLWidget):
     frame_ready = Signal()
     mpv_event = Signal(int, int)        # event id, end-file reason
@@ -49,35 +176,10 @@ class MpvWidget(QOpenGLWidget):
                            terminal="no", audio_client_name="Ice",
                            log_handler=self._mpv_log, loglevel="warn")
         try:
-            log.info(f"player engine: {self.mpv.mpv_version}")
+            log.info(f"player engine: {self.mpv.mpv_version} · drawing: inside Ice (OpenGL)")
         except Exception:  # noqa: BLE001
             pass
-        opts = {
-            "hwdec": "auto-safe",
-            "cache": "yes",
-            "cache-on-disk": "yes",
-            "demuxer-cache-dir": str(cache_dir() / "stream"),
-            "demuxer-max-back-bytes": "300MiB",
-            "cache-pause-initial": "no",
-            "cache-pause-wait": "2",
-            "network-timeout": "20",
-            "stream-lavf-o": "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=30",
-            "user-agent": "Ice",
-            "sub-auto": "fuzzy",
-            "audio-file-auto": "no",
-            # English audio first, whatever the file marks as default (falls back to the default if none).
-            "alang": "en,eng,english",
-            "video-sync": "audio",
-            # Resume at the nearest keyframe instead of decoding forward to the exact second: starts
-            # much faster on big files. Seeks you make yourself are still exact (see seek()).
-            "hr-seek": "no",
-        }
-        os.makedirs(opts["demuxer-cache-dir"], exist_ok=True)
-        for k, v in opts.items():
-            try:
-                self.mpv[k] = v
-            except Exception as e:  # noqa: BLE001  (older mpv may lack an option; skip it)
-                print(f"mpv option {k} not set: {e}")
+        _apply_mpv_options(self.mpv)
         self.ctx = None
         self._proc = mpv.MpvGlGetProcAddressFn(self._get_proc)
         self.frame_ready.connect(self.update, Qt.QueuedConnection)
@@ -105,8 +207,7 @@ class MpvWidget(QOpenGLWidget):
         eid = event.event_id.value
         if eid == mpv.MpvEventID.END_FILE:
             reason = int(event.data.reason)
-            log.info(f"mpv: file ended, reason {reason} ({ {0: 'end', 2: 'stopped', 3: 'quit', 4: 'ERROR', 5: 'replaced'}.get(reason, '?') })"
-                     + (f", error {getattr(event.data, 'error', '')}" if reason == 4 else ""))
+            _log_end(event, reason)
             self.mpv_event.emit(eid, reason)
         elif eid in (mpv.MpvEventID.FILE_LOADED, mpv.MpvEventID.PLAYBACK_RESTART):
             self.mpv_event.emit(eid, -1)
@@ -638,7 +739,16 @@ class PlayerPage(QWidget):
         self.setAttribute(Qt.WA_StyledBackground, True)
         self.setStyleSheet("QWidget#Player { background: black; }")
 
-        self.video = MpvWidget(self)
+        self.native = native_video_wanted(ctx.settings)
+        if self.native:
+            self.video = NativeVideo(self)
+            self.ui = Overlay(self)          # the controls float over the video in here
+            self.video.mouse.connect(self._video_mouse, Qt.QueuedConnection)
+            self._vt = self.ui               # where mouse events on the picture arrive
+        else:
+            self.video = MpvWidget(self)
+            self.ui = self
+            self._vt = self.video
         self.video.mpv_event.connect(self._mpv_event)
         m = self.video.mpv
         vol = ctx.settings["volume"]
@@ -868,7 +978,7 @@ class PlayerPage(QWidget):
 
         for w in self.findChildren(QWidget):
             w.setMouseTracking(True)
-        self.video.installEventFilter(self)
+        self._vt.installEventFilter(self)
         self.info.installEventFilter(self)
 
         # Playback info overlay (press I).
@@ -884,13 +994,110 @@ class PlayerPage(QWidget):
                                 "padding: 4px 9px; font-weight: 600;")
         self.hint.hide()
         self._hint_for = None
-        for w in self.findChildren(QWidget):
+        if self.native:
+            # Everything that floats over the picture lives in the controls layer (same coordinates: the layer
+            # is always exactly the player's size and place).
+            for w in [c for c in self.children() if isinstance(c, QWidget) and c is not self.video and c is not self.ui]:
+                shown = not w.isHidden()
+                w.setParent(self.ui)
+                w.setVisible(shown)
+            # Keep the layer glued to the player as the window moves, resizes, minimizes, goes full screen.
+            QTimer.singleShot(0, lambda: self.window().installEventFilter(self))
+        for w in self._all_children():
             if w is not self.hint and w is not self.video:
                 w.installEventFilter(self)
+
+    # ------------------------------------------------------------------ the controls layer (Direct3D video)
+
+    def _all_children(self):
+        kids = self.findChildren(QWidget)
+        if self.ui is not self:
+            kids += self.ui.findChildren(QWidget)
+        return kids
+
+    def _set_mpv_cursor(self, visible: bool):
+        if self.native:
+            try:
+                self.video.mpv["cursor-autohide"] = "no" if visible else "always"
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _overlay_needed(self) -> bool:
+        """Is anything showing over the picture? If not, the controls layer comes off the screen and mpv's
+        window has the picture all to itself."""
+        if self.mode == "mini" or self.controls_shown:
+            return True
+        floating = [self.skip_btn, self.up_next, self.spinner, self.status, self.signal_pill, self.toast,
+                    self.error_box, self.stats]
+        if getattr(self, "test_box", None) is not None:
+            floating.append(self.test_box)
+        return any(not w.isHidden() for w in floating)
+
+    def _sync_ui(self):
+        """Direct3D video: put the controls layer exactly over the player, or take it away."""
+        if self.ui is self:
+            return
+        win = self.window()
+        if self.isVisible() and win.isVisible() and not win.isMinimized() and self._overlay_needed():
+            r = QRect(self.mapToGlobal(QPoint(0, 0)), self.size())
+            if self.ui.geometry() != r:
+                self.ui.setGeometry(r)
+            if not self.ui.isVisible():
+                self.ui.show()
+                self.ui.raise_()
+        elif self.ui.isVisible():
+            self.ui.hide()
+
+    def _video_mouse(self, what: str):
+        """Mouse on the picture while the controls layer is off the screen (reported by mpv's window)."""
+        if not self.active:
+            return
+        if what in ("click", "dbl"):
+            self._take_keyboard()
+        if self.mode == "mini":
+            if what == "click":
+                self.expand()
+            elif what in ("up", "down"):
+                self.change_volume(5 if what == "up" else -5)
+            return
+        if what == "move":
+            self.show_controls()
+        elif what == "click":
+            self.show_controls()
+            self.click_timer.start()
+        elif what == "dbl":
+            self.click_timer.stop()
+            self.toggle_fullscreen.emit()
+        elif what in ("up", "down"):
+            self.change_volume(5 if what == "up" else -5)
+
+    def _take_keyboard(self):
+        """A click on mpv's window gives it the keyboard; hand it back so the shortcuts keep working."""
+        if sys.platform == "win32":
+            try:
+                ctypes.windll.user32.SetFocus(int(self.window().winId()))
+            except Exception:  # noqa: BLE001
+                pass
+        self.setFocus()
+
+    def moveEvent(self, e):
+        super().moveEvent(e)
+        self._sync_ui()
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        self._sync_ui()
+
+    def hideEvent(self, e):
+        super().hideEvent(e)
+        self._sync_ui()
 
     # ------------------------------------------------------------------ layout
 
     def resizeEvent(self, e):
+        if self.ui is not self:
+            self.ui.resize(self.size())
+            self._sync_ui()
         self._layout()
 
     def _layout(self):
@@ -899,6 +1106,8 @@ class PlayerPage(QWidget):
             self._layout_mini(w, h)
             return
         self.video.setGeometry(0, 0, w, h)
+        if self.ui is not self:
+            self.bar.clearMask()
         self.close_btn.adjustSize()
         self.close_btn.move(18, 18)
         self.bar.setGeometry(0, h - BAR_H, w, BAR_H)
@@ -938,6 +1147,9 @@ class PlayerPage(QWidget):
         th = bh - 16
         tw = int(th * 16 / 9)
         self.video.setGeometry(10, top + 8, tw, th)
+        if self.ui is not self:
+            # The bar is in the layer above the video: leave a hole where the picture is.
+            self.bar.setMask(QRegion(self.bar.rect()).subtracted(QRegion(QRect(10, 8, tw, th))))
         cs = self.center.sizeHint()
         self.center.setGeometry((w - cs.width()) // 2, (bh - cs.height()) // 2, cs.width(), cs.height())
         rs = self.right.sizeHint()
@@ -1872,7 +2084,7 @@ class PlayerPage(QWidget):
 
     def _test_label(self, text: str, ms: int = 0):
         if not hasattr(self, "test_box"):
-            self.test_box = QLabel(self)
+            self.test_box = QLabel(self.ui)
             self.test_box.setWordWrap(True)
             self.test_box.setStyleSheet("background: rgba(16,16,20,0.88); color: white; border-radius: 10px;"
                                         " padding: 10px 14px; font-size: 13px;")
@@ -2390,6 +2602,7 @@ class PlayerPage(QWidget):
 
         self._keep_subs_off()
         self._prefer_english_audio()
+        self._sync_ui()
         self._preload_next(stream_done)
         self._update_markers()
         self._set_play_icon(not paused, buffering)
@@ -2593,7 +2806,8 @@ class PlayerPage(QWidget):
             f"Delayed frames  {g('vo-delayed-frame-count') or 0}",
             f"Loaded ahead  {time_str(self.buffered)}  ·  {speed:.1f} Mbps download",
             f"Video bitrate  {(g('video-bitrate') or 0) / 1e6:.1f} Mbps",
-            f"Graphics  {getattr(self.video, 'renderer', '') or '?'}",
+            f"Graphics  {getattr(self.video, 'renderer', '') or '?'}"
+            + (f"  ·  {g('current-vo') or '?'} / {g('current-gpu-context') or '?'}" if self.native else "  ·  OpenGL"),
             "Press I to hide",
         ]
         self.stats.setText("\n".join(lines))
@@ -2628,7 +2842,7 @@ class PlayerPage(QWidget):
         if self._user_picked_audio or not self.file_loaded or self._audio_checked_until < time.monotonic():
             return
         try:
-            tracks = [t for t in self.video.mpv.track_list if t.get("type") == "audio"]
+            tracks = [t for t in (self._prop("track-list", []) or []) if t.get("type") == "audio"]
         except Exception:
             return
         def english(t):
@@ -2674,7 +2888,9 @@ class PlayerPage(QWidget):
             self.video.raise_()
             self.spinner.raise_()
         self.unsetCursor()
-        self.video.unsetCursor()
+        self._vt.unsetCursor()
+        self._set_mpv_cursor(True)
+        self._sync_ui()
         self.hide_timer.start(self.HIDE_AFTER_MS)
 
     def hide_controls(self):
@@ -2687,8 +2903,10 @@ class PlayerPage(QWidget):
         self._hide_hint()
         self.scrub.tip.hide()
         self.setCursor(Qt.BlankCursor)
-        self.video.setCursor(Qt.BlankCursor)
+        self._vt.setCursor(Qt.BlankCursor)
+        self._set_mpv_cursor(False)
         self._place_floating()
+        self._sync_ui()
 
     def _auto_hide(self):
         if not self.active or self.dragging or self.error_box.isVisible() or self.mode == "mini":
@@ -2744,20 +2962,25 @@ class PlayerPage(QWidget):
             return True
         if t0 in (QEvent.Leave, QEvent.Hide, QEvent.MouseButtonPress) and obj is self._hint_for:
             self._hide_hint(obj)
-        if obj not in (self.video, self.info):
+        if self.ui is not self and obj is self.window():
+            if t0 in (QEvent.Move, QEvent.Resize, QEvent.WindowStateChange, QEvent.Show, QEvent.Hide,
+                      QEvent.ActivationChange):
+                QTimer.singleShot(0, self._sync_ui)
             return False
-        if self.mode == "mini" and obj in (self.video, self.info):
+        if obj not in (self._vt, self.info):
+            return False
+        if self.mode == "mini" and obj in (self._vt, self.info):
             # Mini player: click the picture or the title to open the full player.
             if e.type() == QEvent.MouseButtonPress and e.button() == Qt.LeftButton:
                 self.expand()
                 return True
             if e.type() == QEvent.MouseButtonDblClick:
                 return True
-            if obj is self.video and e.type() == QEvent.Wheel:
+            if obj is self._vt and e.type() == QEvent.Wheel:
                 self.change_volume(5 if e.angleDelta().y() > 0 else -5)
                 return True
             return False
-        if obj is self.video:
+        if obj is self._vt:
             t = e.type()
             if t == QEvent.MouseMove:
                 self.show_controls()

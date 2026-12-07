@@ -24,10 +24,39 @@ CHUNK = 1 << 20
 RETRY_SECS = 30
 
 
+_moved = False
+
+
 def folder() -> Path:
-    d = Path(os.environ.get("ICE_DOWNLOADS") or cache_dir().parent / "Downloads")
+    global _moved
+    d = Path(os.environ.get("ICE_DOWNLOADS") or cache_dir() / "Downloads")
     d.mkdir(parents=True, exist_ok=True)
+    if not _moved and not os.environ.get("ICE_DOWNLOADS"):
+        _moved = True
+        _bring_old(d)
     return d
+
+
+def _bring_old(d: Path):
+    """Builds 62-65 kept downloads one folder too high (AppData\\Local\\Downloads). Move Ice's own files (only
+    the ones its list names) into Ice's folder."""
+    old = cache_dir().parent / "Downloads"
+    lst = old / "downloads.json"
+    if not lst.exists() or (d / "downloads.json").exists():
+        return
+    try:
+        entries = json.loads(lst.read_text(encoding="utf-8"))
+        n = 0
+        for e in entries:
+            for name in (f"{e['key']}.{e.get('ext') or 'mkv'}", f"{e['key']}.{e.get('ext') or 'mkv'}.part"):
+                src = old / name
+                if src.exists():
+                    shutil.move(str(src), str(d / name))
+                    n += 1
+        shutil.move(str(lst), str(d / "downloads.json"))
+        print(f"Downloads: moved {n} file(s) into {d}")
+    except Exception as ex:  # noqa: BLE001
+        print(f"Downloads: couldn't move the old downloads: {ex}")
 
 
 def size_str(n: int) -> str:
