@@ -155,18 +155,21 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("Ice")
-        # Windows: keep a 1-pixel border in full screen. Without it the desktop compositor switches a full-screen
-        # OpenGL window into an exclusive mode and the screen blacks out for a moment on entering/leaving full
-        # screen and whenever a menu opens over the video. This is Qt's own switch for it, so Qt still knows the
-        # window is full screen (setting the border behind Qt's back made it lose track and get stuck).
-        if sys.platform == "win32":
-            self.setAttribute(Qt.WA_NativeWindow)
-            wh = self.windowHandle()
-            if wh is not None:
-                wh.setProperty("_q_has_border_in_fullscreen", True)
         self.setWindowIcon(QIcon(resource_path("icon.ico")))
         self.setMinimumSize(980, 640)
         self.ctx = Context(self)
+        # Windows, older OpenGL drawing only: keep a 1-pixel border in full screen. Without it the desktop
+        # compositor switches a full-screen OpenGL window into an exclusive mode and the screen blacks out for a
+        # moment on entering/leaving full screen and whenever a menu opens over the video. This is Qt's own
+        # switch, so Qt still knows the window is full screen (changing the border behind Qt's back makes it
+        # lose track: stuck in full screen, Esc does nothing). With mpv's own Direct3D window (the default)
+        # the main window isn't an OpenGL window, so no border: it showed as a gray line around the picture.
+        if sys.platform == "win32":
+            from .player import native_video_wanted
+            self.setAttribute(Qt.WA_NativeWindow)
+            wh = self.windowHandle()
+            if wh is not None:
+                wh.setProperty("_q_has_border_in_fullscreen", not native_video_wanted(self.ctx.settings))
         self.ctx.data_changed.connect(self._data_changed)
         from . import imdb
         imdb.on_ready(self.ctx.data_changed.emit)   # fresh IMDb ratings: redraw the page with them
@@ -449,8 +452,7 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(500, self._border_check)
 
     def _border_check(self):
-        """Windows: log the frame styles of Ice's windows (the thin gray line around the full-screen
-        player). If Windows gave the full-screen window a 1-pixel border (WS_BORDER), take it off."""
+        """Windows: log the frame styles and sizes of Ice's windows after going in or out of full screen."""
         if sys.platform != "win32":
             return
         try:
@@ -483,7 +485,7 @@ class MainWindow(QMainWindow):
             sw, sh = round(g.width() * dpr), round(g.height() * dpr)
             print(f"window check: full screen {self.isFullScreen()} · screen {sw}x{sh} at {sx},{sy} (scale {dpr:g})")
             main = int(self.winId())
-            st = info("Ice window", main)
+            info("Ice window", main)
             p = self.player
             if getattr(p, "native", False):
                 if p.ui is not p and p.ui.isVisible():
@@ -493,12 +495,6 @@ class MainWindow(QMainWindow):
                 child = u.GetWindow(ctypes.c_void_p(vh), 5)    # GW_CHILD: mpv's own window
                 if child:
                     info("mpv", int(child))
-            if self.isFullScreen() and st & 0x00800000:
-                new = st & ~0x00800000
-                u.SetWindowLongW(ctypes.c_void_p(main), -16, ctypes.c_long(new - (1 << 32) if new >= 1 << 31 else new))
-                u.SetWindowPos(ctypes.c_void_p(main), None, sx, sy, sw, sh, 0x0004 | 0x0010 | 0x0020)
-                print("window check: took the 1-pixel border off the full-screen window")
-                info("Ice window after", main)
         except Exception as e:  # noqa: BLE001
             print("window check failed:", e)
 
