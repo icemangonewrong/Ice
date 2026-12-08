@@ -283,7 +283,12 @@ class RatingRow(QWidget):
             if sc.get(k) is not None:
                 self.h.addWidget(Badge(k, sc[k], link(k, s_kind, tmdb_id, imdb_id, title)))
         self.h.addStretch()
-        self.setVisible(self.h.count() > 1)
+        if self.h.count() <= 1:
+            self.hide()
+        elif self.parent() is not None:
+            # Only once it sits on a page: showing a widget with no parent yet opens it as its own
+            # little "Ice" window for a moment (the flash when an info page opens).
+            self.show()
 
 
 def open_person_imdb(ctx, tmdb_id: Optional[int], name: str):

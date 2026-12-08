@@ -446,6 +446,61 @@ class MainWindow(QMainWindow):
             self._fs_by_player = self.player_covering()
             self.showFullScreen()
         self.player.set_fullscreen_icon(self.isFullScreen())
+        QTimer.singleShot(500, self._border_check)
+
+    def _border_check(self):
+        """Windows: log the frame styles of Ice's windows (the thin gray line around the full-screen
+        player). If Windows gave the full-screen window a 1-pixel border (WS_BORDER), take it off."""
+        if sys.platform != "win32":
+            return
+        try:
+            import ctypes
+            import ctypes.wintypes as wt
+            u = ctypes.windll.user32
+            u.GetWindowLongW.restype = ctypes.c_long
+            u.GetWindow.restype = ctypes.c_void_p
+
+            def rect(h):
+                r = wt.RECT()
+                u.GetWindowRect(ctypes.c_void_p(h), ctypes.byref(r))
+                return r.left, r.top, r.right - r.left, r.bottom - r.top
+
+            def info(name, h):
+                st = u.GetWindowLongW(ctypes.c_void_p(h), -16) & 0xFFFFFFFF
+                ex = u.GetWindowLongW(ctypes.c_void_p(h), -20) & 0xFFFFFFFF
+                edges = [n for bit, n in ((0x00800000, "BORDER"), (0x00400000, "DLGFRAME"), (0x00040000, "THICKFRAME"))
+                         if st & bit] + [n for bit, n in ((0x200, "CLIENTEDGE"), (0x100, "WINDOWEDGE"),
+                                                          (0x1, "DLGMODALFRAME"), (0x20000, "STATICEDGE")) if ex & bit]
+                x, y, w, hh = rect(h)
+                print(f"window check {name}: style {st:#010x} ex {ex:#010x} edges {edges or 'none'} "
+                      f"at {x},{y} size {w}x{hh}")
+                return st
+
+            scr = self.screen()
+            dpr = scr.devicePixelRatio()
+            g = scr.geometry()
+            sx, sy = round(g.x() * dpr), round(g.y() * dpr)
+            sw, sh = round(g.width() * dpr), round(g.height() * dpr)
+            print(f"window check: full screen {self.isFullScreen()} · screen {sw}x{sh} at {sx},{sy} (scale {dpr:g})")
+            main = int(self.winId())
+            st = info("Ice window", main)
+            p = self.player
+            if getattr(p, "native", False):
+                if p.ui is not p and p.ui.isVisible():
+                    info("controls layer", int(p.ui.winId()))
+                vh = int(p.video.winId())
+                info("video", vh)
+                child = u.GetWindow(ctypes.c_void_p(vh), 5)    # GW_CHILD: mpv's own window
+                if child:
+                    info("mpv", int(child))
+            if self.isFullScreen() and st & 0x00800000:
+                new = st & ~0x00800000
+                u.SetWindowLongW(ctypes.c_void_p(main), -16, ctypes.c_long(new - (1 << 32) if new >= 1 << 31 else new))
+                u.SetWindowPos(ctypes.c_void_p(main), None, sx, sy, sw, sh, 0x0004 | 0x0010 | 0x0020)
+                print("window check: took the 1-pixel border off the full-screen window")
+                info("Ice window after", main)
+        except Exception as e:  # noqa: BLE001
+            print("window check failed:", e)
 
     # ------------------------------------------------------------------ events
 
