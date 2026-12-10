@@ -680,12 +680,12 @@ class LiveTVPage(QWidget):
         sv = QVBoxLayout(side)
         sv.setContentsMargins(14, 24, 10, 14)
         sv.setSpacing(10)
-        top = QHBoxLayout()
+        self.pl_name = label("", "H2")          # the playlist's name, as you named it
+        self.pl_name.setWordWrap(True)
+        sv.addWidget(self.pl_name)
         cap = label("CHANNEL GROUPS", "Muted")
         cap.setFont(theme.font(9, QFont.Bold))
-        top.addWidget(cap)
-        top.addStretch()
-        sv.addLayout(top)
+        sv.addWidget(cap)
         self.group_filter = QLineEdit()
         self.group_filter.setPlaceholderText("Find a group")
         self.group_filter.setClearButtonEnabled(True)
@@ -790,6 +790,9 @@ class LiveTVPage(QWidget):
         self._poke()
 
     def _channels_changed(self):
+        act = manager.active()
+        self.pl_name.setText(act["name"] if act else "")
+        self.pl_name.setVisible(bool(act))
         self.counts = manager.group_counts()
         if self.group not in (FAV, ALL, RECENT) and self.group not in self.counts:
             self.group = ALL
