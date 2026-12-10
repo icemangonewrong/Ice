@@ -541,11 +541,18 @@ class PlaylistDialog(QDialog):
         self.user = QLineEdit()
         self.pw = QLineEdit()
         self.pw.setEchoMode(QLineEdit.Password)
+        self.server.textChanged.connect(self._pasted_link)
         form.addRow("Name", self.name)
         form.addRow("Server", self.server)
         form.addRow("Username", self.user)
         form.addRow("Password", self.pw)
         v.addLayout(form)
+        from PySide6.QtWidgets import QCheckBox
+        self.fix = QCheckBox("Correct the server address automatically")
+        self.fix.setToolTip("If signing in fails, try the address without extra parts after the port, "
+                            "and with https:// instead of http:// (or the other way round).")
+        self.fix.setChecked(True)
+        v.addWidget(self.fix)
         self.msg = label("", "Muted", wrap=True)
         v.addWidget(self.msg)
         bottom = QHBoxLayout()
@@ -576,6 +583,17 @@ class PlaylistDialog(QDialog):
         has = self.list.count() > 0
         self.edit_btn.setEnabled(has)
         self.del_btn.setEnabled(has)
+
+    def _pasted_link(self, text: str):
+        """A whole playlist link pasted into Server: fill in the username and password from it."""
+        srv, user, pw = iptv.split_link(text)
+        if user and pw:
+            self.server.blockSignals(True)
+            self.server.setText(srv)
+            self.server.blockSignals(False)
+            self.user.setText(user)
+            self.pw.setText(pw)
+            self.msg.setText("Took the username and password from the link.")
 
     def _sel(self) -> Optional[str]:
         it = self.list.currentItem()
@@ -613,7 +631,7 @@ class PlaylistDialog(QDialog):
             return
         self.save_btn.setEnabled(False)
         self.msg.setText("Signing in…")
-        args = (self.name.text(), self.server.text(), self.user.text(), self.pw.text(), self.editing)
+        args = (self.name.text(), self.server.text(), self.user.text(), self.pw.text(), self.editing, self.fix.isChecked())
 
         def done(info):
             self.save_btn.setEnabled(True)
@@ -625,7 +643,8 @@ class PlaylistDialog(QDialog):
                     when = " · account good until " + time.strftime("%b %d, %Y", time.localtime(int(exp)))
             except (TypeError, ValueError):
                 pass
-            self.msg.setText(f"Signed in. {len(manager.channels):,} channels loaded{when}.")
+            note = (info or {}).get("note") or ""
+            self.msg.setText((note + ". " if note else "") + f"Signed in. {len(manager.channels):,} channels loaded{when}.")
             self.editing = None
             self.form_title.setText("Add a playlist (Xtream Codes)")
             self.save_btn.setText("Sign in and add")

@@ -152,6 +152,78 @@ class Xtream:
         return f"{self.server}/live/{u}/{p}/{ch.id}.{fmt}"
 
 
+def split_link(text: str) -> tuple[str, str, str]:
+    """A pasted playlist link (…/get.php?username=U&password=P&type=m3u_plus, or …/player_api.php?…):
+    the server, username and password in it. Anything else comes back as (text, "", "")."""
+    t = (text or "").strip()
+    try:
+        u = urllib.parse.urlsplit(t if re.match(r"^https?://", t, re.I) else "http://" + t)
+        q = urllib.parse.parse_qs(u.query)
+        if q.get("username") and q.get("password"):
+            return f"{u.scheme}://{u.netloc}{u.path}", q["username"][0], q["password"][0]
+    except ValueError:
+        pass
+    return t, "", ""
+
+
+def address_tries(text: str) -> list[str]:
+    """The server address as typed (made tidy), then the likely fixes: without the extra path, and the other
+    of http / https. Like Fred TV's "Correct URL automatically", but it tries them all for you."""
+    t = (text or "").strip()
+    if not t:
+        return []
+    typed_scheme = re.match(r"^(https?)://", t, re.I)
+    if not typed_scheme:
+        t = "http://" + t
+    u = urllib.parse.urlsplit(t)
+    host = u.netloc
+    path = re.sub(r"/(player_api|get|xmltv|panel_api)\.php$", "", u.path.rstrip("/"), flags=re.I).rstrip("/")
+    path = re.sub(r"/(c|stalker_portal(/c)?|portal\.php)$", "", path, flags=re.I)   # portal addresses
+    scheme = u.scheme.lower()
+    other = "https" if scheme == "http" else "http"
+    out = []
+    for sc in (scheme, other):
+        for pth in ((path, "") if path else ("",)):
+            a = f"{sc}://{host}{pth}"
+            if a not in out:
+                out.append(a)
+    return out
+
+
+def connect(server: str, user: str, password: str) -> tuple["Xtream", dict, str]:
+    """Background thread. Signs in, trying the likely fixes of the address in turn.
+    Returns the client that worked, the account details and a note of what was corrected ("" if nothing)."""
+    srv, u2, p2 = split_link(server)
+    if u2 and not user.strip():
+        user, password = u2, p2
+    tries = address_tries(srv)
+    if not tries:
+        raise XtreamError("Fill in the server address.")
+    first_err = None
+    for i, addr in enumerate(tries):
+        c = Xtream(addr, user, password)
+        try:
+            info = c.login()
+        except XtreamError as e:
+            log.info(f"Live TV: sign-in at {urllib.parse.urlsplit(addr).scheme}://{urllib.parse.urlsplit(addr).netloc}"
+                     f"{urllib.parse.urlsplit(addr).path} failed: {e}")
+            first_err = first_err or e
+            if "turned down" in str(e) and i == 0:
+                # The server answered and refused the login: a different address won't help.
+                raise
+            continue
+        had_scheme = bool(re.match(r"^https?://", srv.strip(), re.I))
+        typed = normalize_server(srv if had_scheme else "http://" + srv.strip())
+        if c.server != typed:
+            note = f"Ice corrected the server address to {c.server}"
+        elif not had_scheme:
+            note = "The address had no http:// or https://, so http:// was used"
+        else:
+            note = ""
+        return c, info, note
+    raise first_err or XtreamError("Couldn't reach the provider.")
+
+
 class LiveItem(Item):
     """A channel, dressed as an Item so the player can play it (no Plex involved)."""
 
@@ -212,10 +284,17 @@ class LiveTV(QObject):
         p = self.active()
         return p["id"] if p else ""
 
-    def save_playlist(self, name: str, server: str, user: str, password: str, pid: Optional[str] = None) -> dict:
-        """Background thread. Checks the login, then saves the playlist and makes it the active one."""
-        c = Xtream(server, user, password)
-        info = c.login()
+    def save_playlist(self, name: str, server: str, user: str, password: str, pid: Optional[str] = None,
+                      autocorrect: bool = True) -> dict:
+        """Background thread. Checks the login (trying the likely fixes of the address if `autocorrect`),
+        then saves the playlist and makes it the active one. The account details get "note": what was corrected."""
+        if autocorrect:
+            c, info, note = connect(server, user, password)
+        else:
+            c = Xtream(server, user, password)
+            info, note = c.login(), ""
+        info = dict(info or {})
+        info["note"] = note
         pls = self.playlists()
         if not pid:
             pid = f"p{int(time.time() * 1000)}"
