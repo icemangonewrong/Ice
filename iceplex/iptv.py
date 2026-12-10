@@ -79,6 +79,23 @@ def _b64(s) -> str:
         return str(s).strip()
 
 
+def _why(e: Exception, host: str) -> str:
+    """Why a request failed, in plain words (never the link itself: it holds the password)."""
+    t = str(e)
+    if isinstance(e, requests.exceptions.SSLError):
+        return f"{host} has no working https (secure) connection."
+    if any(k in t for k in ("getaddrinfo failed", "Name or service not known", "NameResolutionError",
+                            "nodename nor servname", "No address associated", "Temporary failure in name resolution")):
+        return f"The PC couldn't find {host}: the name didn't look up. Check the address; a DNS filter or VPN may also be blocking it."
+    if isinstance(e, requests.exceptions.Timeout):
+        return f"{host} didn't answer in time."
+    if "Connection refused" in t or "10061" in t:
+        return f"{host} refused the connection (wrong port, or the server is down)."
+    if "Connection aborted" in t or "reset" in t.lower() or "RemoteDisconnected" in t:
+        return f"{host} dropped the connection."
+    return f"Couldn't reach {host} ({type(e).__name__})."
+
+
 def normalize_server(s: str) -> str:
     s = (s or "").strip()
     if not s:
@@ -106,7 +123,7 @@ class Xtream:
         try:
             r = self.s.get(self.server + "/player_api.php", params=q, timeout=timeout)
         except requests.RequestException as e:
-            raise XtreamError(f"Couldn't reach the provider ({type(e).__name__}).") from None
+            raise XtreamError(_why(e, urllib.parse.urlsplit(self.server).hostname or "the server")) from None
         if r.status_code in (401, 403):
             raise XtreamError("The provider turned down the username or password.")
         if r.status_code != 200:
