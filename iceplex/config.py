@@ -70,6 +70,11 @@ class Settings:
         "asyncProps": True,         # read player status from mpv's own updates, never wait on it (build 52: off)
         "ratingsShown": ["rt", "pop", "imdb", "tmdb"],   # badges on title pages
         "posterRating": "imdb",                          # the one on posters ("none" = no badge)
+        "iptvPlaylists": [],   # Live TV: Xtream Codes logins [{id, name, server, user, pass}]
+        "iptvActive": "",      # id of the playlist shown
+        "iptvSort": "number",  # number / name
+        "iptvFavorites": {}, "iptvPinned": {}, "iptvRecent": {}, "iptvLast": {}, "iptvGroup": {},   # per playlist
+        "startTab": "home",    # home / livetv: which tab Ice opens on
         "seerrUrl": "",   # Seerr, for Discover and requesting things not in the library (none until it's set up)
     }
 

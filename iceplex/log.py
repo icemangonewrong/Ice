@@ -21,8 +21,15 @@ _ready = False
 _TOKEN = re.compile(r"""(X-Plex-Token(?:=|%3D|['"]?:\s*['"]?))[^&\s"'<>]+""", re.IGNORECASE)
 
 
+# Live TV links carry the IPTV login: /live/USER/PASS/123.ts and ...?username=USER&password=PASS
+_LIVE_PATH = re.compile(r"(/(?:live|movie|series|timeshift)/)[^/\s]+/[^/\s]+/", re.IGNORECASE)
+_LIVE_QUERY = re.compile(r"((?:username|password)=)[^&\s\"'<>]+", re.IGNORECASE)
+
+
 def scrub(text: str) -> str:
-    return _TOKEN.sub(r"\1***", text)
+    text = _TOKEN.sub(r"\1***", text)
+    text = _LIVE_PATH.sub(r"\1***/***/", text)
+    return _LIVE_QUERY.sub(r"\1***", text)
 
 
 class _Scrubbed(logging.Formatter):

@@ -689,6 +689,33 @@ class SettingsPage(ScrollPage):
         b.clicked.connect(self.ctx.forget_server)
         self.body.addWidget(b, 0, Qt.AlignLeft)
 
+        self.section("Live TV", "Your IPTV playlists (Xtream Codes logins). One is shown at a time.")
+        from . import iptv as _iptv
+        act = _iptv.manager.active()
+        n = len(_iptv.manager.playlists())
+        self.body.addWidget(label(f"Showing “{act['name']}” · {n} playlist{'s' if n != 1 else ''}" if act
+                                  else "No playlist added yet."))
+        lt = QHBoxLayout()
+        lt.setSpacing(10)
+        pb = button("Playlists…")
+
+        def _open_pl():
+            from .livetv_ui import PlaylistDialog
+            PlaylistDialog(self).exec()
+            self.refresh()
+        pb.clicked.connect(_open_pl)
+        lt.addWidget(pb)
+        lt.addSpacing(18)
+        lt.addWidget(label("Open Ice on"))
+        start = QComboBox()
+        start.addItem("Home", "home")
+        start.addItem("Live TV", "livetv")
+        start.setCurrentIndex(1 if s["startTab"] == "livetv" else 0)
+        start.currentIndexChanged.connect(lambda i, c=start: s.__setitem__("startTab", c.itemData(i)))
+        lt.addWidget(start)
+        lt.addStretch()
+        self.body.addLayout(lt)
+
         self.section("Accent color", "Used for buttons, progress bars, the loading circle and highlights.")
         sw = QHBoxLayout()
         sw.setSpacing(10)

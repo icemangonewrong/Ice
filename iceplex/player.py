@@ -969,6 +969,8 @@ class PlayerPage(QWidget):
 
         # --- state ----------------------------------------------------------
         self.item: Optional[Item] = None
+        self.live = False            # a Live TV channel is playing
+        self.live_list = []          # the channel list it was picked from (Page Up / Page Down)
         self.next_item: Optional[Item] = None
         self.markers: list[dict] = []
         self.pending_subs: list[dict] = []
@@ -1294,6 +1296,9 @@ class PlayerPage(QWidget):
         # Latest click wins: if you start something else before this one's details arrive, this one is dropped.
         self._start_gen = getattr(self, "_start_gen", 0) + 1
         gen = self._start_gen
+        if getattr(item, "live", False):
+            self._load(item, True)
+            return
 
         def prepare():
             target = item
@@ -1370,7 +1375,11 @@ class PlayerPage(QWidget):
         self.finishing = False
         self.offline = False
         self.last_data = time.monotonic()
-        if item.type == "episode":
+        self.live = bool(getattr(item, "live", False))
+        self.scrub.setVisible(not self.live)
+        if self.live:
+            self._set_info(item.title, self._live_line())
+        elif item.type == "episode":
             self._set_info(item.display_title, f"{item.episode_code}  ·  {item.title}")
         else:
             self._set_info(item.display_title, str(item.get("year") or ""))
@@ -1385,15 +1394,24 @@ class PlayerPage(QWidget):
         self._open(resume)
         self._apply_audio_delay(force=True)
         self.poll.start()
-        self.report_timer.start()
         self.device_timer.start()
-        vstore.opened(item.key)
-        prefetch.rebase = self._rebase_url
-        self._fetch_extras(item)
         self._stall_reset()
         self._log_state = None
         self._beat_at = time.monotonic() + 20
         self._last_drops = 0
+        if self.live:
+            ch = item.channel
+            log.info(f"PLAY Live TV: {ch.name}  (channel {ch.num or '-'}, id {ch.id}, buffer {int(self.readahead)} s)")
+            from . import iptv
+            iptv.manager.watched(ch.id)
+            iptv.manager.want_guide([ch.id])
+            self._show_next(len(self.live_list) > 1)
+            self.next_btn.setToolTip("Next channel (Page Down)")
+            return
+        self.report_timer.start()
+        vstore.opened(item.key)
+        prefetch.rebase = self._rebase_url
+        self._fetch_extras(item)
         log.info(f"PLAY {item.display_title}" + (f" {item.episode_code} {item.title}" if is_ep else "")
                  + f"  (key {item.key}, from {time_str(resume)}, {item.media.get('videoResolution', '?')} "
                  f"{item.media.get('videoCodec', '?')}/{item.media.get('audioCodec', '?')}, "
@@ -1482,6 +1500,15 @@ class PlayerPage(QWidget):
     def _configure_cache(self, item: Item):
         minutes = int(self.ctx.settings["bufferMinutes"] or 2)
         secs = minutes * 60
+        if getattr(item, "live", False):
+            self.readahead = 60
+            m = self.video.mpv
+            for k, v in (("demuxer-max-bytes", "400MiB"), ("demuxer-readahead-secs", "60"), ("cache-secs", "60")):
+                try:
+                    m[k] = v
+                except Exception as e:  # noqa: BLE001
+                    print(f"mpv option {k}: {e}")
+            return
         kbps = item.media.get("bitrate")
         size = item.part.get("size")
         if kbps:
@@ -1505,6 +1532,14 @@ class PlayerPage(QWidget):
         m = self.video.mpv
         self.file_loaded = False
         self._opened_at = time.monotonic()
+        if getattr(self.item, "live", False):
+            self._apply_switches({k: self.ctx.settings[k] for k in SWITCH_KEYS}, reload_audio=False)
+            log.info("open live channel" + (" again" if direct else ""))
+            m.loadfile(self.item.url, **{"network-timeout": "20", "sid": "no"})
+            m.pause = False
+            self.user_paused = False
+            self._set_play_icon(True)
+            return
         url = self.ctx.client.direct_url(self.item)
         from .downloads import manager as _downloads
         dl = _downloads.local_file(self.item.key)
@@ -1707,6 +1742,8 @@ class PlayerPage(QWidget):
         self.next_item = None
         self.preload = None
         self._preload_extras = None
+        self.live = False
+        self.scrub.setVisible(True)
         prefetch.keep_only(set())
         if item:
             vstore.closed(item.key)
@@ -1782,6 +1819,9 @@ class PlayerPage(QWidget):
         """More than 5 seconds in: back to the start. Within the first 5 seconds: previous episode."""
         if not self.active or not self.item or self.switching:
             return
+        if getattr(self, "live", False):
+            self.channel_step(-1)
+            return
         if self.cur > 5 or self.item.type != "episode":
             self.seek(0)
             if self._prop("pause", False):
@@ -1803,7 +1843,37 @@ class PlayerPage(QWidget):
                 self._toast("This is the first episode")
         run_bg(lambda: self.ctx.client.episode_before(item), got, lambda e: setattr(self, "switching", False))
 
+    def channel_step(self, step: int):
+        """Live TV: the next or previous channel in the list it was picked from."""
+        from . import iptv
+        lst = getattr(self, "live_list", None) or []
+        cur = self.item.channel.id if getattr(self.item, "live", False) else None
+        ids = [c.id for c in lst]
+        if not ids or cur not in ids:
+            return
+        ch = lst[(ids.index(cur) + step) % len(ids)]
+        it = iptv.manager.item_for(ch)
+        if it:
+            self.spinner.show()
+            self._load(it, from_start=True)
+
+    def _live_line(self) -> str:
+        from . import iptv
+        ch = self.item.channel if getattr(self.item, "live", False) else None
+        if not ch:
+            return ""
+        cur, nxt = iptv.manager.now_next(ch.id)
+        parts = [f"Ch {ch.num}" if ch.num else ""]
+        if cur:
+            parts.append(f"{cur.title}  ({iptv.time_left(cur.left_secs())} left)")
+        if nxt:
+            parts.append(f"Next {iptv.clock(nxt.start)}: {nxt.title}")
+        return "  ·  ".join(p for p in parts if p)
+
     def next_episode(self):
+        if self.active and getattr(self, "live", False) and not self.switching:
+            self.channel_step(1)
+            return
         if self.active and self.next_item and not self.switching:
             self._switch_to(self.next_item)
 
@@ -2385,7 +2455,10 @@ class PlayerPage(QWidget):
         if not self.has_played:
             self.failures += 1
             if self.failures >= 4:
-                self._fatal("This video couldn't be played.\nCheck your connection to the Plex server.")
+                if getattr(self, "live", False):
+                    self._fatal("This channel couldn't be played.\nIt may be off the air, or the provider is busy.")
+                else:
+                    self._fatal("This video couldn't be played.\nCheck your connection to the Plex server.")
                 return
         wait = self.RETRY_WAITS[min(self._reconnects, len(self.RETRY_WAITS) - 1)]
         self._reconnects += 1
@@ -2395,6 +2468,10 @@ class PlayerPage(QWidget):
         self.retry_timer.start(wait * 1000)
 
     def _retry(self):
+        if self.active and self.item and getattr(self, "live", False):
+            self._last_reopen = time.monotonic()
+            self._open(0, direct=True)
+            return
         if self.active and self.item:
             log.info(f"Reopening the stream at {time_str(self.cur)} (straight from the server, {self.ctx.client.address_line()})")
             self._last_reopen = time.monotonic()
@@ -2599,7 +2676,11 @@ class PlayerPage(QWidget):
         self.buffering = buffering
         self._log_tick(paused, pfc, buffering, now)
 
-        if (self.offline or self._reconnects) and buffering:
+        if (self.offline or self._reconnects) and buffering and getattr(self, "live", False):
+            self.status.setText("No signal" if not self._reconnects else f"Reconnecting to the channel… (try {self._reconnects})")
+            self.status.show()
+            self.signal_pill.hide()
+        elif (self.offline or self._reconnects) and buffering:
             self.status.setText("No signal — will pick up where it left off" if not self._reconnects else
                                 f"Reconnecting… (try {self._reconnects}) — will pick up where it left off")
             self.status.show()
@@ -2614,6 +2695,21 @@ class PlayerPage(QWidget):
         if self.mode == "mini":
             self.status.hide()
             self.signal_pill.hide()
+
+        if getattr(self, "live", False):
+            if eof and not self.reloading:
+                self._schedule_retry("the channel's stream ended")
+            self._keep_subs_off()
+            self._prefer_english_audio()
+            self._sync_ui()
+            self._set_play_icon(not paused, buffering)
+            if now - getattr(self, "_live_info_at", 0) > 15:
+                self._live_info_at = now
+                self._set_info(self.item.title, self._live_line())
+            ahead = f"   ·   {time_str(self.buffered)} ahead" if self.buffered > 1 else ""
+            self.time_lbl.setText(f"● LIVE{ahead}")
+            self._place_floating()
+            return
 
         # Reached the end of what was downloaded before the real end (connection gave out).
         if eof and not self.finishing:
@@ -2637,7 +2733,7 @@ class PlayerPage(QWidget):
         self._place_floating()
 
     def _report(self):
-        if not self.active or not self.item or self.offline:
+        if not self.active or not self.item or self.offline or getattr(self, "live", False):
             return
         item, t, d = self.item, self.cur, self.dur
         st = "paused" if self._prop("pause", False) else "playing"
@@ -3031,6 +3127,8 @@ class PlayerPage(QWidget):
             self.skip(-10)
         elif k in (Qt.Key_Right, Qt.Key_L):
             self.skip(10)
+        elif k in (Qt.Key_PageUp, Qt.Key_PageDown) and getattr(self, "live", False):
+            self.channel_step(-1 if k == Qt.Key_PageUp else 1)
         elif k == Qt.Key_Up:
             self.change_volume(5)
         elif k == Qt.Key_Down:

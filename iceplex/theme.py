@@ -421,6 +421,71 @@ def _draw(name: str, p: QPainter, s: float, color: str):
         p.drawLine(QPointF(s * .32, s * .46), QPointF(s * .5, s * .64))
         p.drawLine(QPointF(s * .68, s * .46), QPointF(s * .5, s * .64))
         p.drawLine(QPointF(s * .22, s * .80), QPointF(s * .78, s * .80))
+    elif name == "livetv":
+        # broadcast antenna: a mast with two pairs of arcs
+        p.setPen(_pen(color, lw * 0.85))
+        p.setBrush(Qt.NoBrush)
+        cx, cy = s * .5, s * .40
+        p.drawLine(QPointF(cx, cy), QPointF(cx, s * .86))
+        p.setBrush(c)
+        p.drawEllipse(QPointF(cx, cy), s * .07, s * .07)
+        p.setBrush(Qt.NoBrush)
+        for r in (s * .18, s * .32):
+            p.drawArc(QRectF(cx - r, cy - r, 2 * r, 2 * r), 135 * 16, 90 * 16)
+            p.drawArc(QRectF(cx - r, cy - r, 2 * r, 2 * r), -45 * 16, 90 * 16)
+    elif name in ("star", "star_on"):
+        path = QPainterPath()
+        for i in range(10):
+            ang = -math.pi / 2 + i * math.pi / 5
+            rr = s * (.40 if i % 2 == 0 else .17)
+            pt = QPointF(s * .5 + rr * math.cos(ang), s * .54 + rr * math.sin(ang))
+            path.moveTo(pt) if i == 0 else path.lineTo(pt)
+        path.closeSubpath()
+        p.setPen(_pen(color, lw * 0.7))
+        p.setBrush(c if name == "star_on" else Qt.NoBrush)
+        p.drawPath(path)
+    elif name == "guide":
+        p.setPen(_pen(color, lw * 0.8))
+        p.setBrush(Qt.NoBrush)
+        p.drawRoundedRect(QRectF(s * .14, s * .20, s * .72, s * .62), s * .08, s * .08)
+        p.drawLine(QPointF(s * .14, s * .38), QPointF(s * .86, s * .38))
+        p.drawLine(QPointF(s * .40, s * .38), QPointF(s * .40, s * .82))
+        p.drawLine(QPointF(s * .40, s * .60), QPointF(s * .86, s * .60))
+        p.drawLine(QPointF(s * .64, s * .38), QPointF(s * .64, s * .60))
+    elif name == "sort":
+        p.setPen(_pen(color, lw * 0.85))
+        p.setBrush(Qt.NoBrush)
+        for x, up in ((s * .34, True), (s * .66, False)):
+            p.drawLine(QPointF(x, s * .18), QPointF(x, s * .82))
+            tip = s * .18 if up else s * .82
+            d = s * .14 if up else -s * .14
+            p.drawLine(QPointF(x, tip), QPointF(x - s * .12, tip + d))
+            p.drawLine(QPointF(x, tip), QPointF(x + s * .12, tip + d))
+    elif name in ("pin", "pin_on"):
+        p.setPen(_pen(color, lw * 0.75))
+        p.setBrush(c if name == "pin_on" else Qt.NoBrush)
+        head = QPainterPath()
+        head.moveTo(s * .34, s * .16)
+        head.lineTo(s * .66, s * .16)
+        head.lineTo(s * .60, s * .42)
+        head.lineTo(s * .72, s * .56)
+        head.lineTo(s * .28, s * .56)
+        head.lineTo(s * .40, s * .42)
+        head.closeSubpath()
+        p.drawPath(head)
+        p.drawLine(QPointF(s * .5, s * .56), QPointF(s * .5, s * .86))
+    elif name == "refresh":
+        p.setPen(_pen(color, lw * 0.85))
+        p.setBrush(Qt.NoBrush)
+        p.drawArc(QRectF(s * .20, s * .20, s * .60, s * .60), 60 * 16, 290 * 16)
+        tip = QPointF(s * .5 + s * .30 * math.cos(math.radians(60)), s * .5 - s * .30 * math.sin(math.radians(60)))
+        p.drawLine(tip, tip + QPointF(-s * .16, -s * .03))
+        p.drawLine(tip, tip + QPointF(-s * .02, s * .15))
+    elif name == "list":
+        p.setPen(_pen(color, lw * 0.8))
+        for y in (s * .28, s * .50, s * .72):
+            p.drawLine(QPointF(s * .34, y), QPointF(s * .82, y))
+            p.drawPoint(QPointF(s * .20, y))
     elif name == "check":
         p.setPen(_pen(color, lw))
         p.drawLine(QPointF(s * .22, s * .52), QPointF(s * .42, s * .72))

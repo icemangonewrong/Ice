@@ -462,16 +462,22 @@ class PlexClient:
         return self._items(self.get(f"/library/metadata/{key}/children"))
 
     def metadata(self, key: str) -> Optional[Item]:
+        if str(key).startswith("live:"):
+            return None
         items = self._items(self.get(f"/library/metadata/{key}"))
         return items[0] if items else None
 
     def next_episode(self, show_key: str) -> Optional[Item]:
+        if str(show_key).startswith("live:"):
+            return None
         eps = self._items(self.get(f"/library/metadata/{show_key}/allLeaves"))
         return (next((e for e in eps if e.offset_ms > 0), None)
                 or next((e for e in eps if not (e.get("viewCount") or 0)), None)
                 or (eps[0] if eps else None))
 
     def episode_after(self, item: Item) -> Optional[Item]:
+        if item.key.startswith("live:"):
+            return None
         show = item.get("grandparentRatingKey")
         if item.type != "episode" or not show:
             return None
@@ -493,6 +499,8 @@ class PlexClient:
 
     def details(self, key: str) -> Optional[Item]:
         """Full metadata including intro/credits markers and every subtitle stream."""
+        if str(key).startswith("live:"):
+            return None
         items = self._items(self.get(f"/library/metadata/{key}", params={"includeMarkers": 1}))
         return items[0] if items else None
 
@@ -582,6 +590,8 @@ class PlexClient:
         """Tells Plex where you are. Reports for one title go out one at a time, newest wins: an older report
         that is still waiting (or was saved for later) is never sent after a newer one got through, so
         Continue Watching can't jump backward."""
+        if getattr(item, "live", False):
+            return            # Live TV: nothing to tell Plex
         params = {"ratingKey": item.key, "key": f"/library/metadata/{item.key}",
                   "state": state, "time": int(time_ms), "duration": int(duration_ms)}
         pkey = self._pkey(item.key)
@@ -609,6 +619,8 @@ class PlexClient:
 
     def save_spot(self, item: Item, time_ms: int, duration_ms: int):
         """Keeps this spot on disk to send later (used when Ice closes, before trying the server)."""
+        if getattr(item, "live", False):
+            return            # Live TV: nothing to tell Plex
         params = {"ratingKey": item.key, "key": f"/library/metadata/{item.key}",
                   "state": "stopped", "time": int(time_ms), "duration": int(duration_ms)}
         pkey = self._pkey(item.key)
@@ -728,6 +740,8 @@ class PlexClient:
             lock.release()
 
     def mark_watched(self, key: str):
+        if str(key).startswith("live:"):
+            return
         self._fire("/:/scrobble", {"identifier": "com.plexapp.plugins.library", "key": key})
 
     def mark_unwatched(self, key: str):
@@ -746,6 +760,8 @@ class PlexClient:
 
     def direct_url(self, item: Item) -> Optional[str]:
         """Original file, no server-side conversion (true direct play)."""
+        if getattr(item, "live", False):
+            return getattr(item, "url", None)
         s = self.server
         key = item.part.get("key")
         if not s or not key:

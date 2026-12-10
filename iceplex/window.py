@@ -37,6 +37,8 @@ class Context(QObject):
         self.client.on_server_changed = lambda s: self.settings.__setitem__("server", s)
         from . import downloads
         downloads.setup(self.client)
+        from . import iptv
+        iptv.setup(self.settings)
         from . import vstore
         from .util import run_bg as _run_bg
         vstore.server_id = lambda: (self.client.server or {}).get("clientIdentifier", "")
@@ -148,9 +150,9 @@ class NavButton(QPushButton):
 
 
 class MainWindow(QMainWindow):
-    TABS = [("Home", "home"), ("Discover", "compass"), ("Requests", "requests"), ("Libraries", "grid"),
-            ("Downloads", "download"), ("Search", "search"), ("Settings", "gear")]
-    REQUESTS, LIBRARIES, DOWNLOADS, SEARCH, SETTINGS = 2, 3, 4, 5, 6
+    TABS = [("Home", "home"), ("Live TV", "livetv"), ("Discover", "compass"), ("Requests", "requests"),
+            ("Libraries", "grid"), ("Downloads", "download"), ("Search", "search"), ("Settings", "gear")]
+    LIVETV, DISCOVER, REQUESTS, LIBRARIES, DOWNLOADS, SEARCH, SETTINGS = 1, 2, 3, 4, 5, 6, 7
 
     def __init__(self):
         super().__init__()
@@ -285,7 +287,8 @@ class MainWindow(QMainWindow):
         else:
             self.server_lbl.setText(f"Server: {self.ctx.server_name()}")
             self.outer.setCurrentWidget(self.main)
-            self.switch_tab(0)
+            from . import iptv
+            self.switch_tab(self.LIVETV if self.ctx.settings["startTab"] == "livetv" and iptv.manager.configured else 0)
 
     def _reset_main(self):
         for w in self.history:
@@ -310,12 +313,14 @@ class MainWindow(QMainWindow):
         if i not in self.tab_roots:
             from .discover import DiscoverPage, RequestsPage
             from .downloads_ui import DownloadsPage
-            page = [HomePage, DiscoverPage, RequestsPage, LibrariesPage, DownloadsPage, SearchPage, SettingsPage][i](self.ctx)
+            from .livetv_ui import LiveTVPage
+            page = [HomePage, LiveTVPage, DiscoverPage, RequestsPage, LibrariesPage, DownloadsPage, SearchPage,
+                    SettingsPage][i](self.ctx)
             self.tab_roots[i] = page
             self.stack.addWidget(page)
         elif i == 0:
             self.tab_roots[0].refresh_if_stale()
-        elif hasattr(self.tab_roots[i], "refresh") and i in (1, self.REQUESTS, self.LIBRARIES, self.SETTINGS):
+        elif hasattr(self.tab_roots[i], "refresh") and i in (self.LIVETV, self.DISCOVER, self.REQUESTS, self.LIBRARIES, self.SETTINGS):
             self.tab_roots[i].refresh()
         page = self.tab_roots[i]
         self.stack.setCurrentWidget(page)
