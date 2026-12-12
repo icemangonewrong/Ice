@@ -423,22 +423,41 @@ class PlexClient:
         return [d for d in dirs if d.get("type") in ("movie", "show")]
 
     def continue_watching(self) -> list[Item]:
+        """On Deck (in-progress videos and the next episode of shows you're watching, newest first) plus
+        anything extra the server's Continue Watching hub has. The hub on its own leaves out a next episode
+        that hasn't been started (e.g. S2E9 after finishing S2E8). One entry per show."""
+        hub: list[Item] = []
         try:
             hubs = self._hubs(self.get("/hubs/home/continueWatching"))
-            items = [Item(m) for h in hubs for m in (h.get("Metadata") or [])]
-            if items:
-                return items
+            hub = [Item(m) for h in hubs for m in (h.get("Metadata") or [])]
         except Exception:
             pass
+        if not hub:
+            try:
+                hubs = self._hubs(self.get("/hubs", params={"count": 30}))
+                match = next((h for h in hubs if "continue" in (h.get("hubIdentifier") or "")), None) \
+                    or next((h for h in hubs if "ondeck" in (h.get("hubIdentifier") or "")), None)
+                hub = [Item(m) for m in (match or {}).get("Metadata") or []]
+            except Exception:
+                pass
         try:
-            hubs = self._hubs(self.get("/hubs", params={"count": 30}))
-            match = next((h for h in hubs if "continue" in (h.get("hubIdentifier") or "")), None) \
-                or next((h for h in hubs if "ondeck" in (h.get("hubIdentifier") or "")), None)
-            if match and match.get("Metadata"):
-                return [Item(m) for m in match["Metadata"]]
+            deck = self._items(self.get("/library/onDeck"))
         except Exception:
-            pass
-        return self._items(self.get("/library/onDeck"))
+            if not hub:
+                raise
+            deck = []
+        out, seen, shows = [], set(), set()
+        for it in deck + hub:
+            if it.key in seen:
+                continue
+            seen.add(it.key)
+            show = it.get("grandparentRatingKey") if it.type == "episode" else None
+            if show:
+                if show in shows:
+                    continue
+                shows.add(show)
+            out.append(it)
+        return out
 
     def recently_added(self, section: str, count: int = 30) -> list[Item]:
         return self._items(self.get(f"/library/sections/{section}/recentlyAdded", params={
