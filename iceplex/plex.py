@@ -20,6 +20,43 @@ class PlexError(Exception):
 # Item model
 # ---------------------------------------------------------------------------
 
+class VersionProblem(Exception):
+    """Plex won't send any version of this video. .kind: 'dead' (Plex prefers a version whose file is gone
+    and refuses the good one), 'missing' (every file is gone), 'refused', or 'other'."""
+
+    def __init__(self, msg: str, kind: str, item=None, dead_ids=None, dead_names=None):
+        super().__init__(msg)
+        self.kind = kind
+        self.item = item
+        self.dead_ids = dead_ids or []
+        self.dead_names = dead_names or []
+
+
+def version_problem(item, found: dict) -> Optional[VersionProblem]:
+    """None if a version plays (or the server couldn't be asked); otherwise what's wrong, in plain words."""
+    if found.get("ok") or found.get("unreachable") or not (item.d.get("Media") or []):
+        return None
+    media = item.d.get("Media") or []
+
+    def name(i):
+        return str((media[i].get("Part") or [{}])[0].get("file") or "").replace("\\", "/").rsplit("/", 1)[-1]
+    dead, refused, codes = found["dead"], found["refused"], found["codes"]
+    alive = [i for i in range(len(media)) if i not in dead]
+    if dead and refused:
+        names = [name(i) for i in dead]
+        return VersionProblem(
+            "Plex is holding on to a copy of this video whose file was deleted\n(" + ", ".join(names) + "),\n"
+            "so it won't send the good copy. Remove the deleted copy from Plex to play it.",
+            "dead", item, [media[i].get("id") for i in dead], names)
+    if not alive or all(codes.get(i) == 404 for i in alive):
+        return VersionProblem("This video's file is missing on the server.\n"
+                              "(If every video says this, the server's storage is down.)", "missing", item)
+    if refused:
+        return VersionProblem("Plex refused to send this video (503).", "refused", item)
+    c = next((codes[i] for i in alive if i in codes), "?")
+    return VersionProblem(f"Plex answered {c} for this video instead of sending it.", "other", item)
+
+
 class Item:
     """One Plex item (movie, show, season or episode). Wraps the JSON dict."""
 
@@ -194,8 +231,10 @@ class Item:
 
     @property
     def media(self) -> dict:
+        """The version Ice plays: the one picked by PlexClient.choose_version (the first one until then)."""
         m = self.d.get("Media") or []
-        return m[0] if m else {}
+        i = self.d.get("_mi", 0)
+        return m[i] if 0 <= i < len(m) else (m[0] if m else {})
 
     @property
     def part(self) -> dict:
@@ -480,11 +519,75 @@ class PlexClient:
     def children(self, key: str) -> list[Item]:
         return self._items(self.get(f"/library/metadata/{key}/children"))
 
-    def metadata(self, key: str) -> Optional[Item]:
+    def metadata(self, key: str, check_files: bool = False) -> Optional[Item]:
+        """check_files: Plex also says, per version, whether its file is still there (exists=False when not)."""
         if str(key).startswith("live:"):
             return None
-        items = self._items(self.get(f"/library/metadata/{key}"))
+        items = self._items(self.get(f"/library/metadata/{key}", {"checkFiles": 1} if check_files else None))
         return items[0] if items else None
+
+    # -- which version to play ------------------------------------------------------
+
+    def probe_part(self, part_key: str) -> int:
+        """Asks Plex for the first 1 KB of a file, as a player would. 206/200 = Plex sends it; 503 = Plex
+        refuses it (it would play a different version); 404 = the file is gone. Raises if the server
+        can't be reached."""
+        s = self.server
+        url = s["baseURL"] + part_key
+        r = self.session.get(url, headers={**self.headers(s["accessToken"]), "Range": "bytes=0-1023"},
+                             timeout=(4, 10), stream=True)
+        try:
+            return r.status_code
+        finally:
+            r.close()
+
+    def choose_version(self, item: Item) -> dict:
+        """Picks the version Plex will actually send, before playing it: versions whose file is gone are
+        skipped, the rest are tried with a 1 KB request, and the first Plex sends is used. Returns what was
+        found ({'ok', 'codes', 'dead', 'refused'}); item.media then points at the chosen version.
+        Without Plex's file check (older item details) every version counts as present."""
+        media = item.d.get("Media") or []
+        out = {"ok": False, "codes": {}, "dead": [], "refused": [], "unreachable": False}
+        if not media:
+            return out
+        alive = []
+        for i, m in enumerate(media):
+            p = (m.get("Part") or [{}])[0]
+            if p.get("exists") is False:
+                out["dead"].append(i)
+                out["codes"][i] = "missing"
+            else:
+                alive.append(i)
+        for i in alive:
+            p = (media[i].get("Part") or [{}])[0]
+            try:
+                code = self.probe_part(p.get("key") or "")
+            except Exception as e:  # noqa: BLE001
+                out["codes"][i] = type(e).__name__
+                out["unreachable"] = True
+                break
+            out["codes"][i] = code
+            if code in (200, 206):
+                item.d["_mi"] = i
+                out["ok"] = True
+                break
+            if code == 503:
+                out["refused"].append(i)
+        if not out["ok"] and alive and not out["unreachable"]:
+            item.d["_mi"] = alive[0]
+        names = [str((m.get("Part") or [{}])[0].get("file") or "").replace("\\", "/").rsplit("/", 1)[-1] for m in media]
+        log_line = "; ".join(f"{i}: {names[i]} -> {out['codes'].get(i, 'not tried')}" for i in range(len(media)))
+        from . import log
+        log.info(f"Versions of {item.display_title}: {log_line}")
+        return out
+
+    def delete_version(self, item_key: str, media_id) -> None:
+        """Removes one version from Plex (Plex's own 'Delete' for a version). Only used for a version whose
+        file is already gone, so nothing on disk is touched."""
+        self._server_req("DELETE", f"/library/metadata/{item_key}/media/{media_id}", None, 15)
+
+    def refresh_item(self, key: str) -> None:
+        self._server_req("PUT", f"/library/metadata/{key}/refresh", None, 15)
 
     def next_episode(self, show_key: str) -> Optional[Item]:
         if str(show_key).startswith("live:"):

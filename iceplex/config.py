@@ -75,6 +75,7 @@ class Settings:
         "iptvSort": "number",  # number / name
         "iptvFavorites": {}, "iptvPinned": {}, "iptvRecent": {}, "iptvLast": {}, "iptvGroup": {},   # per playlist
         "startTab": "home",    # home / livetv: which tab Ice opens on
+        "radarrUrl": "", "radarrKey": "", "sonarrUrl": "", "sonarrKey": "",   # only if Seerr can't supply them
         "seerrUrl": "",   # Seerr, for Discover and requesting things not in the library (none until it's set up)
     }
 

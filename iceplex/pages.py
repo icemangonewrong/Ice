@@ -923,6 +923,48 @@ class SettingsPage(ScrollPage):
         row.addStretch()
         self.body.addLayout(row)
 
+        self.section("Replace copies (Radarr / Sonarr)",
+                     "\"Replace this copy…\" on a movie or episode deletes a bad file, blocklists it and gets "
+                     "another. Ice gets the Radarr and Sonarr addresses and keys from Seerr; fill these in only "
+                     "if that doesn't work.")
+        from PySide6.QtWidgets import QGridLayout
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(12)
+        for r_, (kind, nm) in enumerate((("radarr", "Radarr"), ("sonarr", "Sonarr"))):
+            grid.addWidget(label(nm), r_, 0)
+            u_ = QLineEdit(s[f"{kind}Url"] or "")
+            u_.setPlaceholderText("from Seerr" if kind else "")
+            u_.setMaximumWidth(300)
+            u_.editingFinished.connect(lambda u_=u_, kind=kind: self.ctx.settings.__setitem__(f"{kind}Url",
+                                                                                              u_.text().strip()))
+            k_ = QLineEdit(s[f"{kind}Key"] or "")
+            k_.setPlaceholderText("API key (from Seerr)")
+            k_.setEchoMode(QLineEdit.Password)
+            k_.setMaximumWidth(300)
+            k_.editingFinished.connect(lambda k_=k_, kind=kind: self.ctx.settings.__setitem__(f"{kind}Key",
+                                                                                              k_.text().strip()))
+            grid.addWidget(u_, r_, 1)
+            grid.addWidget(k_, r_, 2)
+        grid.setColumnStretch(3, 1)
+        self.body.addLayout(grid)
+        arow = QHBoxLayout()
+        atest = button("Test")
+        ares = label("", "Muted", wrap=True)
+
+        def run_arr_test():
+            from . import arr
+            arr.forget_servers()
+            ares.setText("Checking…")
+            settings, sr = self.ctx.settings, self.ctx.seerr()
+            run_bg(lambda: arr.servers(settings, sr),
+                   lambda found: ares.setText(", ".join(f"{a.name} at {a.base}" for a in found)
+                                              or "None found. Check Seerr, or fill these in."),
+                   lambda e: ares.setText(str(e)))
+        atest.clicked.connect(run_arr_test)
+        arow.addWidget(atest)
+        arow.addWidget(ares, 1)
+        self.body.addLayout(arow)
+
         from . import mirror
         if False and mirror.available():   # second headphones: switched off for now (didn't work right)
             self.section("Second headphones", "Also play the sound on a second Bluetooth headset, so two people can "
@@ -1286,6 +1328,15 @@ class PlayableDetailPage(DetailBase):
         row.addWidget(self.watched_button(d))
         from .downloads_ui import DownloadButton
         row.addWidget(DownloadButton(d))
+        if d.type in ("movie", "episode"):
+            rb = button("Replace copy…")
+            rb.setToolTip("Bad copy? Delete it, blocklist it in Radarr/Sonarr and get another")
+
+            def open_replace(_=False, d=d):
+                from .replace_ui import ReplaceDialog
+                ReplaceDialog(self.ctx, d, self.window()).exec()
+            rb.clicked.connect(open_replace)
+            row.addWidget(rb)
         if in_progress:
             row.addSpacing(16)
             bar = QProgressBar()

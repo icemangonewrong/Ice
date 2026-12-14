@@ -925,10 +925,25 @@ class PlayerPage(QWidget):
         self.error_lbl.setAlignment(Qt.AlignCenter)
         self.error_lbl.setFont(theme.font(12, QFont.DemiBold))
         ev.addWidget(self.error_lbl)
+        erow = QHBoxLayout()
+        erow.addStretch()
+        self.err_action = QPushButton("")
+        self.err_action.setObjectName("Primary")
+        self.err_action.clicked.connect(lambda: self._err_cb and self._err_cb())
+        self.err_action.hide()
+        self.err_replace = QPushButton("Replace this copy…")
+        self.err_replace.clicked.connect(self._replace_from_error)
+        self.err_replace.hide()
         eb = QPushButton("Close")
         eb.setObjectName("Primary")
         eb.clicked.connect(self.stop)
-        ev.addWidget(eb, 0, Qt.AlignCenter)
+        self._err_close = eb
+        for b_ in (self.err_action, self.err_replace, eb):
+            erow.addWidget(b_)
+        erow.addStretch()
+        ev.addLayout(erow)
+        self._err_cb = None
+        self._err_item = None
         self.error_box.hide()
 
         self.controls = [self.close_btn, self.bar, self.scrub]
@@ -1166,7 +1181,7 @@ class PlayerPage(QWidget):
         left_w = max(100, cx - 24)
         self.info.setGeometry(28, 22, left_w - 28, BAR_H - 30)
         self.spinner.move((w - self.spinner.width()) // 2, (h - self.spinner.height()) // 2)
-        self.error_box.setGeometry(w // 2 - 260, h // 2 - 80, 520, 160)
+        self.error_box.setGeometry(w // 2 - 320, h // 2 - 100, 640, 200)
         self._place_floating()
 
     def _layout_mini(self, w, h):
@@ -1319,10 +1334,17 @@ class PlayerPage(QWidget):
                 fresh = box.get("v")
                 return fresh or saved
             # Always the latest details: the list this came from may be minutes old, and its resume point with it.
+            # With Plex's file check, so a version whose file is gone is never the one tried.
             try:
-                target = client.metadata(target.key) or target
+                target = client.metadata(target.key, check_files=True) or target
             except Exception as e:  # noqa: BLE001
                 print("fresh details failed, using the list's:", e)
+                return target
+            # The version Plex will really send (it refuses the others with 503).
+            from .plex import version_problem
+            problem = version_problem(target, client.choose_version(target))
+            if problem:
+                raise problem
             return target
 
         def ready(t):
@@ -1332,7 +1354,27 @@ class PlayerPage(QWidget):
                 log.info(f"dropped an older start ({t.display_title}): something newer was picked")
 
         def failed(e):
-            if gen == self._start_gen:
+            if gen != self._start_gen:
+                return
+            from .plex import VersionProblem
+            if isinstance(e, VersionProblem) and e.kind == "dead":
+                def remove():
+                    self.error_box.hide()
+                    self.spinner.show()
+                    ids, key = list(e.dead_ids), e.item.key
+
+                    def work():
+                        for mid in ids:
+                            client.delete_version(key, mid)
+                            log.info(f"Removed the deleted copy (media {mid}) of {e.item.display_title} from Plex")
+                    run_bg(work, lambda _: self.start(e.item, from_start),
+                           lambda err: self._fatal(f"Couldn't remove it from Plex: {err}"))
+                self._fatal(str(e), ("Remove the deleted copy", remove))
+            elif isinstance(e, VersionProblem):
+                # Not for "missing": that's also what a storage outage looks like, and replacing then would
+                # delete a good file.
+                self._fatal(str(e), replace_for=e.item if e.kind != "missing" else None)
+            else:
                 self._fatal(str(e))
         run_bg(prepare, ready, failed)
 
@@ -1802,8 +1844,20 @@ class PlayerPage(QWidget):
         self.begin_shutdown()
         self.finish_shutdown()
 
-    def _fatal(self, msg: str):
+    def _fatal(self, msg: str, action=None, replace_for=None):
+        """Shows an error over the video. action: (button text, callback) for a fix Ice can do right there.
+        replace_for: the movie/episode to offer 'Replace this copy…' for (Radarr/Sonarr)."""
         log.warn("ERROR shown: " + msg.replace("\n", " "))
+        self._err_cb = action[1] if action else None
+        self.err_action.setText(action[0] if action else "")
+        self.err_action.setVisible(bool(action))
+        self._err_close.setObjectName("" if action else "Primary")
+        self._err_close.style().unpolish(self._err_close)
+        self._err_close.style().polish(self._err_close)
+        rep = replace_for if replace_for is not None and getattr(replace_for, "type", "") in ("movie", "episode") \
+            and not getattr(replace_for, "live", False) else None
+        self._err_item = rep
+        self.err_replace.setVisible(rep is not None)
         if self.mode == "mini":
             self.set_mode("full")
         self.spinner.hide()
@@ -1812,6 +1866,49 @@ class PlayerPage(QWidget):
         self.error_box.show()
         self.error_box.raise_()
         self.show_controls()
+
+    def _explain_failure(self):
+        """The video never started: ask Plex for it again (1 KB) to say why, instead of a guess."""
+        item = self.item
+        client = self.ctx.client
+        if not item:
+            self._fatal("This video couldn't be played.")
+            return
+        from .downloads import manager as _downloads
+        if _downloads.local_file(item.key):
+            self._fatal("This downloaded video couldn't be played.\nThe file on this PC may be damaged.")
+            return
+
+        def ask():
+            return client.probe_part(item.part.get("key") or "")
+
+        def told(code):
+            if not self.active or self.item is not item:
+                return
+            log.info(f"Never started: Plex answers {code} for the file")
+            if code in (200, 206):
+                self._fatal("Your server is reachable but isn't sending this video.\n"
+                            "The file may be damaged.", replace_for=item)
+            elif code == 404:
+                self._fatal("This video's file is missing on the server.\n"
+                            "(If every video says this, the server's storage is down.)")
+            elif code == 503:
+                self._fatal("Plex refused to send this video (503).", replace_for=item)
+            else:
+                self._fatal(f"Plex answered {code} for this video instead of sending it.", replace_for=item)
+
+        def unreachable(e):
+            if self.active and self.item is item:
+                log.info(f"Never started: can't reach the server ({type(e).__name__})")
+                self._fatal("Can't reach your Plex server.\nCheck the connection (WireGuard) and try again.")
+        run_bg(ask, told, unreachable)
+
+    def _replace_from_error(self):
+        item = self._err_item
+        if not item:
+            return
+        from .replace_ui import ReplaceDialog
+        ReplaceDialog(self.ctx, item, self.window()).exec()
 
     # ------------------------------------------------------------------ previous / next
 
@@ -2458,7 +2555,7 @@ class PlayerPage(QWidget):
                 if getattr(self, "live", False):
                     self._fatal("This channel couldn't be played.\nIt may be off the air, or the provider is busy.")
                 else:
-                    self._fatal("This video couldn't be played.\nCheck your connection to the Plex server.")
+                    self._explain_failure()
                 return
         wait = self.RETRY_WAITS[min(self._reconnects, len(self.RETRY_WAITS) - 1)]
         self._reconnects += 1
