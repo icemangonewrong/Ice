@@ -105,6 +105,73 @@ def setup():
         BUILD = "dev"
     _log.info("=" * 70)
     _log.info(f"Ice build {BUILD} starting  ·  {platform.platform()}  ·  Python {platform.python_version()}")
+    _native_crashes()
+
+
+_crash_fh = None
+
+
+def _native_crashes():
+    """A crash below Python (mpv, Qt, a driver, or an abort()) kills Ice without a word in this log. So:
+    - faulthandler writes what every Python thread was doing at that moment into crash-<pid>.txt;
+    - the process's real stderr (where mpv / Qt / the C runtime print their last words before aborting) goes
+      to the same file.
+    A normal close deletes the file. On the next start, any file left behind (one per run, so a second Ice
+    starting up can't wipe the first one's) is copied into this log under "Last run crashed", then deleted."""
+    global _crash_fh, _crash_path
+    import faulthandler
+    import glob
+    folder = os.path.dirname(log_file())
+    try:
+        for old in glob.glob(os.path.join(folder, "crash-*.txt")):
+            try:
+                with open(old, encoding="utf-8", errors="replace") as f:
+                    text = f.read()[-20000:]
+                os.remove(old)            # fails while that Ice is still running: then it isn't a crash
+            except OSError:
+                continue
+            if text.strip():
+                _log.error("Last run crashed below Python. What it left behind:\n" + text.rstrip())
+            else:
+                _log.error("Last run ended without closing normally (nothing was left behind; "
+                           "Windows' Application log has the details)")
+        _crash_path = os.path.join(folder, f"crash-{os.getpid()}.txt")
+        _crash_fh = open(_crash_path, "w", encoding="utf-8")
+        faulthandler.enable(file=_crash_fh, all_threads=True)
+        try:
+            os.dup2(_crash_fh.fileno(), 2)              # C-level stderr
+            if sys.platform == "win32":
+                import ctypes
+                import msvcrt
+                ctypes.windll.kernel32.SetStdHandle(-12, msvcrt.get_osfhandle(_crash_fh.fileno()))  # STD_ERROR_HANDLE
+        except Exception as e:  # noqa: BLE001
+            _log.info(f"crash capture: stderr not redirected ({e})")
+    except Exception as e:  # noqa: BLE001
+        _log.info(f"crash capture off ({e})")
+
+
+_crash_path = ""
+
+
+def clean_exit():
+    """Ice closed normally: no crash file means 'no crash' on the next start."""
+    try:
+        import faulthandler
+        faulthandler.disable()
+        if _crash_fh:
+            try:                                   # let go of the copy held as stderr, or Windows won't delete it
+                nul = os.open(os.devnull, os.O_WRONLY)
+                os.dup2(nul, 2)
+                if sys.platform == "win32":
+                    import ctypes
+                    import msvcrt
+                    ctypes.windll.kernel32.SetStdHandle(-12, msvcrt.get_osfhandle(nul))
+            except Exception:  # noqa: BLE001
+                pass
+            _crash_fh.close()
+            os.remove(_crash_path)
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def info(msg: str):

@@ -33,9 +33,15 @@ class _Task(QRunnable):
             result = self.fn()
         except Exception as e:  # noqa: BLE001
             traceback.print_exc()
-            self.bridge.failed.emit(e)
+            try:
+                self.bridge.failed.emit(e)
+            except RuntimeError:
+                pass        # Ice is closing: whoever wanted the answer is already gone
         else:
-            self.bridge.done.emit(result)
+            try:
+                self.bridge.done.emit(result)
+            except RuntimeError:
+                pass
 
 
 _pool = QThreadPool()

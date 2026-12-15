@@ -62,7 +62,9 @@ def main():
         sys.exit(1)
     win = MainWindow()
     win.show_initial()
-    sys.exit(app.exec())
+    code = app.exec()
+    log.clean_exit()
+    sys.exit(code)
 
 
 if __name__ == "__main__":
