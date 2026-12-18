@@ -265,6 +265,26 @@ class Manager(QObject):
                 self._wake.wait(RETRY_SECS)
                 self._wake.clear()
 
+    @staticmethod
+    def _same_start(url: str, part, have: int) -> bool:
+        """Resuming without a validator: the first 64 KB on the server must still match the saved start (a
+        replaced video has a different header). Can't check (no answer) = carry on; the range check still
+        catches a file of another size."""
+        n = min(65536, have)
+        try:
+            with requests.get(url, headers={"Range": f"bytes=0-{n - 1}"}, stream=True, timeout=(10, 20)) as r:
+                if r.status_code not in (200, 206):
+                    return True
+                got = b""
+                for chunk in r.iter_content(16384):     # never more than n bytes, even if it sends the whole file
+                    got += chunk
+                    if len(got) >= n:
+                        break
+            with open(part, "rb") as f:
+                return got[:n] == f.read(n)
+        except (requests.RequestException, OSError):
+            return True
+
     def _download(self, e: dict) -> tuple[bool, str]:
         final = self.path(e)
         part = final.with_suffix(final.suffix + ".part")
@@ -273,9 +293,19 @@ class Manager(QObject):
             return False, "No server"
         have = part.stat().st_size if part.exists() else 0
         total = e.get("size") or 0
-        if total and have >= total:
+        if total and have == total:
             os.replace(part, final)
             return True, ""
+        if have and total and have > total:
+            print(f"Download: {self.describe(e)}: partial file is bigger than the video; starting over")
+            part.unlink(missing_ok=True)
+            have = 0
+        if have and not e.get("validator") and not self._same_start(url, part, have):
+            # No ETag/Last-Modified to ask "same file?" with, and the file's first bytes on the server no longer
+            # match what's saved: it was replaced. Carrying on would mix two versions.
+            print(f"Download: {self.describe(e)} changed on the server; starting over")
+            part.unlink(missing_ok=True)
+            have = 0
         print(f"Download: {'carrying on with' if have else 'starting'} {self.describe(e)}"
               + (f" from {size_str(have)}" if have else ""))
         try:
@@ -295,12 +325,24 @@ class Manager(QObject):
                     if have:
                         print(f"Download: {self.describe(e)} changed on the server or can't resume; starting over")
                     have = 0                      # whole file from the start
+                    # Its size is the size of what's coming now (it may be a replacement of another size).
+                    n = int(r.headers.get("Content-Length") or 0)
+                    if n and n != total:
+                        if total:
+                            print(f"Download: {self.describe(e)} is {size_str(n)} now (was {size_str(total)})")
+                        total = n
+                        e["size"] = total
                 elif have and r.status_code == 206:
                     from .prefetch import check_range
                     cr = r.headers.get("Content-Range", "")
                     rng = check_range(cr, have, (total - 1) if total else (1 << 62), total or None)
                     if not rng:
-                        return False, "Server sent the wrong part"
+                        # Not the part asked for (or the file's size changed): the next try starts over.
+                        print(f"Download: {self.describe(e)}: server sent the wrong part ({cr or 'no Content-Range'}); "
+                              "starting over next try")
+                        part.unlink(missing_ok=True)
+                        e.pop("validator", None)
+                        return False, "Server sent the wrong part; starting over"
                     if not total:
                         import re as _re
                         m = _re.search(r"/(\d+)\s*$", cr)
@@ -338,6 +380,11 @@ class Manager(QObject):
             return False, f"Waiting for a connection ({type(ex).__name__})"
         if total and have < total:
             return False, f"broke off at {size_str(have)} (ended early)"
+        if total and have > total:
+            # More than the video's size: something mixed in. Never kept as finished.
+            part.unlink(missing_ok=True)
+            e.pop("validator", None)
+            return False, f"got {size_str(have)}, more than the video's {size_str(total)}; starting over"
         try:
             os.replace(part, final)
         except OSError as ex:
