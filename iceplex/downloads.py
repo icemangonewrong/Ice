@@ -266,24 +266,26 @@ class Manager(QObject):
                 self._wake.clear()
 
     @staticmethod
-    def _same_start(url: str, part, have: int) -> bool:
+    def _same_start(url: str, part, have: int):
         """Resuming without a validator: the first 64 KB on the server must still match the saved start (a
-        replaced video has a different header). Can't check (no answer) = carry on; the range check still
-        catches a file of another size."""
+        replaced video has a different header). True = same, False = replaced, None = couldn't check (any answer
+        other than the bytes, or no answer): then nothing is resumed."""
         n = min(65536, have)
         try:
             with requests.get(url, headers={"Range": f"bytes=0-{n - 1}"}, stream=True, timeout=(10, 20)) as r:
                 if r.status_code not in (200, 206):
-                    return True
+                    return None
                 got = b""
                 for chunk in r.iter_content(16384):     # never more than n bytes, even if it sends the whole file
                     got += chunk
                     if len(got) >= n:
                         break
+            if len(got) < n:
+                return None
             with open(part, "rb") as f:
                 return got[:n] == f.read(n)
         except (requests.RequestException, OSError):
-            return True
+            return None
 
     def _download(self, e: dict) -> tuple[bool, str]:
         final = self.path(e)
@@ -300,7 +302,12 @@ class Manager(QObject):
             print(f"Download: {self.describe(e)}: partial file is bigger than the video; starting over")
             part.unlink(missing_ok=True)
             have = 0
-        if have and not e.get("validator") and not self._same_start(url, part, have):
+        same = self._same_start(url, part, have) if have and not e.get("validator") else True
+        if same is None:
+            # Couldn't ask the server whether it's still the same file: resuming blind could stitch two versions
+            # together, so this try stops here and the usual retry asks again.
+            return False, "couldn't check the file on the server; trying again"
+        if not same:
             # No ETag/Last-Modified to ask "same file?" with, and the file's first bytes on the server no longer
             # match what's saved: it was replaced. Carrying on would mix two versions.
             print(f"Download: {self.describe(e)} changed on the server; starting over")
@@ -380,11 +387,18 @@ class Manager(QObject):
             return False, f"Waiting for a connection ({type(ex).__name__})"
         if total and have < total:
             return False, f"broke off at {size_str(have)} (ended early)"
+        if have == 0:
+            # Nothing came (an empty answer, size unknown): never a finished download.
+            part.unlink(missing_ok=True)
+            e["received"] = 0
+            return False, "broke off at 0 B (the server sent an empty file)"   # 5 in a row: marked failed
         if total and have > total:
             # More than the video's size: something mixed in. Never kept as finished.
             part.unlink(missing_ok=True)
             e.pop("validator", None)
             return False, f"got {size_str(have)}, more than the video's {size_str(total)}; starting over"
+        if not total:
+            e["size"] = have          # size wasn't known: it's what arrived
         try:
             os.replace(part, final)
         except OSError as ex:
