@@ -1036,7 +1036,8 @@ class SettingsPage(ScrollPage):
                 ("Shift+N", "Next episode"), ("Shift+P", "Restart / previous episode"), ("S", "Skip intro / credits"),
                 ("↑ / ↓", "Volume"), ("M", "Mute"), ("F / double-click", "Full screen"),
                 ("+ / −", "Zoom in / out (steps to fill the screen, then up to 4×)"), ("0", "Original size"),
-                ("Esc", "Pause and minimize the player")]
+                ("Esc", "Pause and minimize the player"),
+                ("Page Up / Down", "Live TV: previous / next channel"), ("End", "Live TV: go to live after a pause")]
         g = QGridLayout()
         g.setHorizontalSpacing(24)
         for i, (k, d) in enumerate(keys):

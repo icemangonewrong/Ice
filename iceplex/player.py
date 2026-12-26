@@ -67,8 +67,9 @@ def _apply_mpv_options(m):
             print(f"mpv option {k} not set: {e}")
 
 
-def ram_cap() -> int:
-    """Most memory the look-ahead may use: a quarter of the free RAM, 2 GiB at most."""
+def ram_cap(held: int = 0) -> int:
+    """Most memory the look-ahead may use: a quarter of the free RAM, 2 GiB at most.
+    held: bytes the player already holds and is about to let go (counts as free)."""
     cap = 2 * 1024 ** 3
     try:
         if sys.platform == "win32":
@@ -83,9 +84,9 @@ def ram_cap() -> int:
             ms = MS()
             ms.len = ctypes.sizeof(MS)
             if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(ms)):
-                cap = min(cap, ms.avail // 4)
+                cap = min(cap, (ms.avail + held) // 4)
         else:
-            cap = min(cap, os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") // 4)
+            cap = min(cap, (os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") + held) // 4)
     except Exception:
         pass
     return max(cap, 150_000_000)
@@ -907,6 +908,15 @@ class PlayerPage(QWidget):
         self.skip_btn.clicked.connect(self._skip_marker)
         self.skip_btn.hide()
 
+        # Live TV, while watching behind live (after a pause or going back).
+        self.live_btn = QPushButton("Go to live", self)
+        self.live_btn.setStyleSheet(overlay_btn_style())
+        self.live_btn.setCursor(Qt.PointingHandCursor)
+        self.live_btn.setFocusPolicy(Qt.NoFocus)
+        self.live_btn.setToolTip("Jump to what's on right now (End)")
+        self.live_btn.clicked.connect(self.go_live)
+        self.live_btn.hide()
+
         self.up_next = UpNextCard(self)
         self.up_next.play_now.connect(lambda: self._advance(user=True))
         self.up_next.cancel.connect(self._cancel_up_next)
@@ -1073,7 +1083,7 @@ class PlayerPage(QWidget):
         window has the picture all to itself."""
         if self.mode == "mini" or self.controls_shown:
             return True
-        floating = [self.skip_btn, self.up_next, self.spinner, self.status, self.signal_pill, self.toast,
+        floating = [self.skip_btn, self.live_btn, self.up_next, self.spinner, self.status, self.signal_pill, self.toast,
                     self.error_box, self.stats]
         if getattr(self, "test_box", None) is not None:
             floating.append(self.test_box)
@@ -1237,7 +1247,7 @@ class PlayerPage(QWidget):
             w.setVisible(mini)
         self.title.setFont(theme.font(12 if mini else 13, QFont.Bold))
         if mini:
-            for w in (self.close_btn, self.skip_btn, self.up_next, self.status, self.signal_pill, self.toast,
+            for w in (self.close_btn, self.skip_btn, self.live_btn, self.up_next, self.status, self.signal_pill, self.toast,
                       self.error_box):
                 w.hide()
             self.scrub.tip.hide()
@@ -1258,6 +1268,7 @@ class PlayerPage(QWidget):
         """The accent color changed."""
         self.vol.setStyleSheet(volume_style())
         self.skip_btn.setStyleSheet(overlay_btn_style())
+        self.live_btn.setStyleSheet(overlay_btn_style())
         self.scrub.update()
         self.spinner.update()
 
@@ -1268,6 +1279,8 @@ class PlayerPage(QWidget):
         above = h - BAR_H - 24 if self.controls_shown else h - 36
         self.skip_btn.adjustSize()
         self.skip_btn.move(w - self.skip_btn.width() - 28, above - self.skip_btn.height())
+        self.live_btn.adjustSize()
+        self.live_btn.move(w - self.live_btn.width() - 28, above - self.live_btn.height())
         self.up_next.adjustSize()
         self.up_next.move(w - self.up_next.width() - 28, above - self.up_next.height())
         for pill, y in ((self.status, h // 2 + 56), (self.signal_pill, 24), (self.toast, 76)):
@@ -1419,6 +1432,7 @@ class PlayerPage(QWidget):
         self.last_data = time.monotonic()
         self.live = bool(getattr(item, "live", False))
         self.scrub.setVisible(not self.live)
+        self.live_btn.hide()
         if self.live:
             self._set_info(item.title, self._live_line())
         elif item.type == "episode":
@@ -1443,7 +1457,7 @@ class PlayerPage(QWidget):
         self._last_drops = 0
         if self.live:
             ch = item.channel
-            log.info(f"PLAY Live TV: {ch.name}  (channel {ch.num or '-'}, id {ch.id}, buffer {int(self.readahead)} s)")
+            log.info(f"PLAY Live TV: {ch.name}  (channel {ch.num or '-'}, id {ch.id}, room to pause {self.live_max / 1e6:.0f} MB)")
             from . import iptv
             iptv.manager.watched(ch.id)
             iptv.manager.want_guide([ch.id])
@@ -1543,9 +1557,14 @@ class PlayerPage(QWidget):
         minutes = int(self.ctx.settings["bufferMinutes"] or 2)
         secs = minutes * 60
         if getattr(item, "live", False):
-            self.readahead = 60
+            # Everything the channel sends is kept in memory, as far as the memory limit allows: that is what
+            # pausing live TV and going back live off. (Memory the player holds now is let go for this channel.)
             m = self.video.mpv
-            for k, v in (("demuxer-max-bytes", "400MiB"), ("demuxer-readahead-secs", "60"), ("cache-secs", "60")):
+            held = int((self._prop("demuxer-cache-state", {}) or {}).get("total-bytes") or 0)
+            self.live_max = max(ram_cap(held), 400 * 1024 * 1024)
+            self.readahead = 6 * 3600
+            for k, v in (("demuxer-max-bytes", str(self.live_max)), ("demuxer-readahead-secs", str(self.readahead)),
+                         ("cache-secs", str(self.readahead))):
                 try:
                     m[k] = v
                 except Exception as e:  # noqa: BLE001
@@ -1560,7 +1579,8 @@ class PlayerPage(QWidget):
         else:
             bps = 2_500_000
         want = int(bps * secs * 1.2)
-        want = max(min(want, ram_cap()), 150_000_000)
+        held = int((self._prop("demuxer-cache-state", {}) or {}).get("total-bytes") or 0)   # e.g. a live channel's
+        want = max(min(want, ram_cap(held)), 150_000_000)
         self.readahead = secs
         m = self.video.mpv
         for k, v in (("demuxer-max-bytes", str(want)), ("demuxer-readahead-secs", str(secs)),
@@ -1577,6 +1597,9 @@ class PlayerPage(QWidget):
         if getattr(self.item, "live", False):
             self._apply_switches({k: self.ctx.settings[k] for k in SWITCH_KEYS}, reload_audio=False)
             log.info("open live channel" + (" again" if direct else ""))
+            self._live_base = None
+            self._live_opened = time.monotonic()
+            self._live_full = False
             m.loadfile(self.item.url, **{"network-timeout": "20", "sid": "no"})
             m.pause = False
             self.user_paused = False
@@ -1785,6 +1808,7 @@ class PlayerPage(QWidget):
         self.preload = None
         self._preload_extras = None
         self.live = False
+        self.live_btn.hide()
         self.scrub.setVisible(True)
         prefetch.keep_only(set())
         if item:
@@ -2745,7 +2769,8 @@ class PlayerPage(QWidget):
         # Is data still arriving? (mpv's speed reading freezes when data stops, so watch the
         # downloaded range grow instead.) If not, and the cache isn't simply full, we've lost signal.
         now = time.monotonic()
-        full = self.buffered >= self.readahead - 15
+        full = self.buffered >= self.readahead - 15 or (
+            self.live and (state.get("fw-bytes") or 0) >= getattr(self, "live_max", 1 << 60) * 0.97)
         progress = (state.get("fw-bytes"), cache_end)
         if progress != getattr(self, "_last_progress", None) or stream_done or full or paused:
             self.last_data = now
@@ -2755,7 +2780,8 @@ class PlayerPage(QWidget):
         self._watch_stall(t, paused, seeking, now)
         playing_now = t is not None and not paused and not idle and not pfc
         # Keep the screen on (no screen saver / display sleep) while a video plays; let it sleep when paused.
-        self._keep_awake(not paused)
+        # A paused live channel is still being saved, so then only the display may sleep, not the PC.
+        self._keep_awake(not paused, system=self.live)
         if self.stats.isVisible():
             self._update_stats()
         if playing_now and not seeking:
@@ -2803,8 +2829,7 @@ class PlayerPage(QWidget):
             if now - getattr(self, "_live_info_at", 0) > 15:
                 self._live_info_at = now
                 self._set_info(self.item.title, self._live_line())
-            ahead = f"   ·   {time_str(self.buffered)} ahead" if self.buffered > 1 else ""
-            self.time_lbl.setText(f"● LIVE{ahead}")
+            self._live_tick(state, paused, full, buffering)
             self._place_floating()
             return
 
@@ -2872,16 +2897,93 @@ class PlayerPage(QWidget):
         m = self.video.mpv
         m.pause = not m.pause
         self.user_paused = bool(m.pause)
-        log.info(f"You {'paused' if m.pause else 'pressed play'} at {time_str(self.cur)}")
+        log.info(f"You {'paused' if m.pause else 'pressed play'} at {time_str(self.cur)}"
+                 + (f" ({time_str(self._live_behind())} behind live)" if self.live else ""))
         self._set_play_icon(not m.pause)
         self._report()
         self.show_controls()
 
+    # -- Live TV: pausing, going back, catching up ---------------------------------
+    # The player keeps what the channel sent in memory. "Behind live" is how much of that lies ahead of the
+    # spot on screen, less the few seconds every channel is ahead by itself (_live_base).
+
+    def _live_margin(self) -> float:
+        b = getattr(self, "_live_base", None)
+        return b if b is not None else max(3.0, min(self.buffered, 20.0))
+
+    def _live_behind(self) -> float:
+        return max(0.0, self.buffered - self._live_margin())
+
+    def _live_tick(self, state: dict, paused: bool, full: bool, buffering: bool):
+        if self._live_base is None and self.has_played and not self.reloading and (
+                paused or time.monotonic() - self._live_opened > 10):
+            self._live_base = self._live_margin()
+        behind = self._live_behind()
+        late = behind > 4
+        if paused:
+            fw = state.get("fw-bytes") or 0
+            room = ""
+            if full:
+                room = "   ·   memory full, no longer saving"
+                if not self._live_full:
+                    self._live_full = True
+                    log.info(f"Live pause: memory full at {time_str(behind)} behind live")
+                    self._toast("The pause limit is reached. What comes now isn't saved.", 8000)
+            elif self.buffered > 20 and fw:
+                left = (self.live_max - fw) / (fw / self.buffered)
+                room = f"   ·   room for {int(left // 60)} min more" if left >= 60 else "   ·   almost full"
+            self.time_lbl.setText(f"Paused   ·   {time_str(behind)} behind live{room}")
+        else:
+            self._live_full = False
+            self.time_lbl.setText(f"{time_str(behind)} behind live" if late else "● LIVE")
+        show = late and self.controls_shown and self.mode != "mini"
+        if show != self.live_btn.isVisibleTo(self.live_btn.parentWidget()):
+            self.live_btn.setVisible(show)
+            if show:
+                self.live_btn.raise_()
+
+    def _live_seek(self, t: float, why: str):
+        """To `t`, kept inside what is saved; never closer to live than the channel normally runs."""
+        state = self._prop("demuxer-cache-state", {}, fresh=True) or {}
+        end = state.get("cache-end")
+        ranges = state.get("seekable-ranges") or []
+        if end is None or not ranges:
+            return
+        here = next((r for r in ranges if r["start"] - 1 <= self.cur <= r["end"] + 1), ranges[-1])
+        last = max(float(end) - self._live_margin(), here["start"])
+        if t >= last and self.cur >= last - 1:
+            self._toast("You're at live", 1500)
+            return
+        if t < here["start"] and self.cur <= here["start"] + 2:
+            self._toast("That's as far back as it goes", 1500)
+            return
+        t = min(max(t, here["start"] + 0.2), last)
+        log.info(f"Live: {why} {time_str(self.cur)} → {time_str(t)} ({time_str(max(0, end - t - self._live_margin()))} behind live)")
+        self.cur = t
+        self.buffered = max(0.0, float(end) - t)
+        try:
+            self.video.mpv.command("seek", f"{t:.3f}", "absolute+exact")
+        except Exception as e:  # noqa: BLE001
+            log.info(f"Live: seek failed ({e})")
+        self.show_controls()
+
+    def go_live(self):
+        if not self.active or not self.live:
+            return
+        if self._live_behind() > 1:
+            self._live_seek(float("inf"), "go to live")
+        if self._prop("pause", False, fresh=True):
+            self.toggle_pause()
+
     def skip(self, secs: float):
+        if self.live:
+            if self.active:
+                self._live_seek(self.cur + secs, f"skip {secs:+.0f} s")
+            return
         self.seek(self.cur + secs)
 
     def seek(self, t: float):
-        if not self.active or not self.item:
+        if not self.active or not self.item or self.live:
             return
         t = max(0.0, min(t, self.dur - 2 if self.dur else t))
         log.info(f"Seek {time_str(self.cur)} → {time_str(t)}")
@@ -2987,16 +3089,20 @@ class PlayerPage(QWidget):
         self.show_controls()
 
     _awake = False
+    _awake_state = (False, False)
 
-    def _keep_awake(self, on: bool):
-        """Windows: stop the display from sleeping / the screen saver while a video is playing."""
-        if sys.platform != "win32" or on == PlayerPage._awake:
+    def _keep_awake(self, on: bool, system: bool = False):
+        """Windows: stop the display from sleeping / the screen saver while a video is playing.
+        system: when not `on`, still keep the PC itself from going to sleep."""
+        if sys.platform != "win32" or (on, system) == PlayerPage._awake_state:
             return
         PlayerPage._awake = on
+        PlayerPage._awake_state = (on, system)
         ES_CONTINUOUS, ES_SYSTEM_REQUIRED, ES_DISPLAY_REQUIRED = 0x80000000, 0x1, 0x2
         try:
             ctypes.windll.kernel32.SetThreadExecutionState(
-                ES_CONTINUOUS | ((ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED) if on else 0))
+                ES_CONTINUOUS | ((ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED) if on else
+                                 ES_SYSTEM_REQUIRED if system else 0))
         except Exception:
             pass
 
@@ -3094,9 +3200,11 @@ class PlayerPage(QWidget):
             for w in self.controls:
                 if w is self.close_btn and self.mode == "mini":
                     continue
+                if w is self.scrub and self.live:
+                    continue
                 w.show()
                 w.raise_()
-            for w in (self.skip_btn, self.up_next, self.spinner, self.status, self.signal_pill, self.toast,
+            for w in (self.skip_btn, self.live_btn, self.up_next, self.spinner, self.status, self.signal_pill, self.toast,
                       self.error_box):
                 w.raise_()
             self._place_floating()
@@ -3226,6 +3334,8 @@ class PlayerPage(QWidget):
             self.skip(10)
         elif k in (Qt.Key_PageUp, Qt.Key_PageDown) and getattr(self, "live", False):
             self.channel_step(-1 if k == Qt.Key_PageUp else 1)
+        elif k == Qt.Key_End and self.live:
+            self.go_live()
         elif k == Qt.Key_Up:
             self.change_volume(5)
         elif k == Qt.Key_Down:
