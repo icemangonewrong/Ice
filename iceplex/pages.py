@@ -706,15 +706,22 @@ class SettingsPage(ScrollPage):
         pb.clicked.connect(_open_pl)
         lt.addWidget(pb)
         lt.addSpacing(18)
-        lt.addWidget(label("Open Ice on"))
-        start = QComboBox()
-        start.addItem("Home", "home")
-        start.addItem("Live TV", "livetv")
-        start.setCurrentIndex(1 if s["startTab"] == "livetv" else 0)
-        start.currentIndexChanged.connect(lambda i, c=start: s.__setitem__("startTab", c.itemData(i)))
-        lt.addWidget(start)
         lt.addStretch()
         self.body.addLayout(lt)
+
+        self.section("Start screen", "The tab Ice opens on.")
+        st = QHBoxLayout()
+        st.addWidget(label("Open Ice on"))
+        start = QComboBox()
+        for text, tab in (("Home", "home"), ("Live TV", "livetv"), ("Discover", "discover"),
+                          ("Requests", "requests"), ("Libraries", "libraries"), ("Downloads", "downloads"),
+                          ("Search", "search"), ("Settings", "settings")):
+            start.addItem(text, tab)
+        start.setCurrentIndex(max(start.findData(s["startTab"]), 0))
+        start.currentIndexChanged.connect(lambda i, c=start: s.__setitem__("startTab", c.itemData(i)))
+        st.addWidget(start)
+        st.addStretch()
+        self.body.addLayout(st)
 
         self.section("Accent color", "Used for buttons, progress bars, the loading circle and highlights.")
         sw = QHBoxLayout()

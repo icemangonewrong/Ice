@@ -287,8 +287,15 @@ class MainWindow(QMainWindow):
         else:
             self.server_lbl.setText(f"Server: {self.ctx.server_name()}")
             self.outer.setCurrentWidget(self.main)
-            from . import iptv
-            self.switch_tab(self.LIVETV if self.ctx.settings["startTab"] == "livetv" and iptv.manager.configured else 0)
+            self.switch_tab(self._start_tab())
+
+    def _start_tab(self) -> int:
+        """The tab picked in Settings (Live TV only when a playlist is set up)."""
+        from . import iptv
+        tab = {"livetv": self.LIVETV, "discover": self.DISCOVER, "requests": self.REQUESTS,
+               "libraries": self.LIBRARIES, "downloads": self.DOWNLOADS, "search": self.SEARCH,
+               "settings": self.SETTINGS}.get(self.ctx.settings["startTab"], 0)
+        return 0 if tab == self.LIVETV and not iptv.manager.configured else tab
 
     def _reset_main(self):
         for w in self.history:
