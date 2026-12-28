@@ -14,4 +14,4 @@ for i in range(15): QTimer.singleShot(7000 + i * 300, lambda i=i: m.command("see
 QTimer.singleShot(12500, lambda: log.info(f"at {m.time_pos} on {m.current_vo}"))
 QTimer.singleShot(13000, app.quit)
 app.exec(); log.info("quit ok"); w.player.video.shutdown(); log.clean_exit()
-print(open("icelogs/ice.log", encoding="utf-8").read().encode("ascii", "replace").decode(), os.listdir("icelogs"), flush=True); os._exit(0)
+os._exit(0)

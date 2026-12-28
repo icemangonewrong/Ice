@@ -36,3 +36,9 @@ jobs:
       - name: Run
         shell: pwsh
         run: python crash_test.py
+      - name: Log
+        if: always()
+        shell: pwsh
+        run: |
+          Get-ChildItem icelogs | ForEach-Object { Write-Host "FILE $($_.Name) $($_.Length)" }
+          Get-Content icelogs/ice.log -Encoding utf8 | ForEach-Object { Write-Host "ICELOG $_" }
