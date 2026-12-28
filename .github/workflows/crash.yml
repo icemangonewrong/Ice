@@ -1,0 +1,38 @@
+name: Crash test
+on: push
+jobs:
+  t:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install python-mpv
+      # The video engine (mpv) for Windows, from the standard mpv Windows builds. Pinned to one known build
+      # (the one tested in builds 55-58), so every Ice build ships the same player. To move to a newer one,
+      # change MPV_TAG/MPV_FILE and set MPV_SHA256 to the new file's SHA-256 (the log prints it).
+      - name: Download libmpv
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MPV_REPO: shinchiro/mpv-winbuild-cmake
+          MPV_TAG: "20261111"
+          MPV_FILE: mpv-dev-x86_64-20261111-git-bcde6b93cc.7z
+          MPV_SHA256: "273c079b11ea5575822f972756f4c9a71149a5c10130353abeb8586738938452"
+        run: |
+          gh release download $env:MPV_TAG --repo $env:MPV_REPO --pattern $env:MPV_FILE --dir mpvdl
+          $hash = (Get-FileHash "mpvdl/$env:MPV_FILE" -Algorithm SHA256).Hash.ToLower()
+          Write-Host "libmpv: $env:MPV_FILE (release $env:MPV_TAG) sha256 $hash"
+          if (-not $env:MPV_SHA256) { throw "MPV_SHA256 isn't set: pin the file's checksum (printed above)" }
+          if ($hash -ne $env:MPV_SHA256.ToLower()) { throw "libmpv checksum doesn't match the pinned one" }
+          7z x "mpvdl/$env:MPV_FILE" -ompv -y | Out-Null
+          $dll = Get-ChildItem mpv -Recurse -Filter libmpv-2.dll | Select-Object -First 1
+          if (-not $dll) { Get-ChildItem mpv -Recurse | ForEach-Object { Write-Host $_.FullName }; throw "libmpv-2.dll not in archive" }
+          Copy-Item $dll.FullName .\libmpv-2.dll
+          Set-Content -Path libmpv-version.txt -Value "$env:MPV_FILE sha256 $hash"
+
+      - name: Run
+        shell: pwsh
+        run: python crash_test.py
