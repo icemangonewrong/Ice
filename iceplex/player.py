@@ -102,6 +102,12 @@ def _log_end(event, reason):
              + (f", error {getattr(event.data, 'error', '')}" if reason == 4 else ""))
 
 
+# mpv's built-in scripts (console, stats, menus…). Ice draws its own controls and uses none of them, but they still
+# ran, and every jump made them raise small internal errors (see log._native_crashes for the crash that led to).
+NO_SCRIPTS = dict(load_scripts="no", load_stats_overlay="no", load_console="no", load_auto_profiles="no",
+                  load_select="no", load_positioning="no", load_commands="no", load_context_menu="no")
+
+
 def native_video_wanted(settings) -> bool:
     """mpv's own Direct3D window (like Plex and plain mpv) unless Settings says the older in-window drawing."""
     if os.environ.get("ICE_NATIVE") in ("0", "1"):
@@ -131,7 +137,7 @@ class NativeVideo(QWidget):
                            force_window="yes", osc="no", osd_level="0", input_default_bindings="no",
                            input_vo_keyboard="no", input_cursor="yes", cursor_autohide="no", ytdl="no",
                            terminal="no", audio_client_name="Ice",
-                           log_handler=MpvWidget._mpv_log, loglevel="warn")
+                           log_handler=MpvWidget._mpv_log, loglevel="warn", **NO_SCRIPTS)
         try:
             log.info(f"player engine: {self.mpv.mpv_version} · drawing: mpv's own window ({vo})")
         except Exception:  # noqa: BLE001
@@ -204,7 +210,7 @@ class MpvWidget(QOpenGLWidget):
         self.mpv = mpv.MPV(vo="libmpv", keep_open="yes", idle="yes", osc="no", osd_level="0",
                            input_default_bindings="no", input_vo_keyboard="no", ytdl="no",
                            terminal="no", audio_client_name="Ice",
-                           log_handler=self._mpv_log, loglevel="warn")
+                           log_handler=self._mpv_log, loglevel="warn", **NO_SCRIPTS)
         try:
             log.info(f"player engine: {self.mpv.mpv_version} · drawing: inside Ice (OpenGL)")
         except Exception:  # noqa: BLE001
