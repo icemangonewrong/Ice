@@ -4,12 +4,17 @@ def child(mode):
     import faulthandler, threading, re
     fh = open(f"c-{mode}.txt", "w")
     os.dup2(fh.fileno(), 2)
+    if mode == "ice":
+        os.environ["ICEPLEX_LOGS"] = os.path.abspath("icelogs"); os.environ["PYTHONIOENCODING"] = "utf-8"
+        from iceplex import log; log.setup()
+        from iceplex.player import NO_SCRIPTS
+        fh = log._crash_fh
     if "all" in mode: faulthandler.enable(file=fh, all_threads=True)
     elif "own" in mode: faulthandler.enable(file=fh, all_threads=False)
     import mpv
     def n():
-        fh.flush(); return open(f"c-{mode}.txt", errors="replace").read().count("e24c4a02")
-    kw = {}
+        fh.flush(); return open(fh.name, errors="replace").read().count("e24c4a02")
+    kw = NO_SCRIPTS if mode == "ice" else {}
     if "noscripts" in mode:
         kw = dict(load_scripts="no", load_stats_overlay="no", load_console="no", load_auto_profiles="no",
                   load_select="no", load_positioning="no", load_commands="no", load_context_menu="no")
@@ -44,16 +49,24 @@ def child(mode):
     for i in range(8): m.play("av://lavfi:testsrc2=size=1280x720:rate=60:duration=600"); time.sleep(1); m.command("stop"); time.sleep(.3)
     print("channel changes", n(), flush=True)
     m.fullscreen = True; time.sleep(1); m.fullscreen = False; time.sleep(1); print("fullscreen", n(), flush=True)
-    print("DONE", flush=True); os._exit(0)
-if len(sys.argv) > 1: child(sys.argv[1])
+    print("DONE", flush=True); m.terminate()
+    if mode == "ice": log.clean_exit()
+    os._exit(0)
+def boom():
+    os.environ["ICEPLEX_LOGS"] = os.path.abspath("icelogs")
+    from iceplex import log; log.setup()
+    if sys.argv[1] == "boom":
+        import ctypes; ctypes.string_at(0)
+    time.sleep(8); log.clean_exit(); os._exit(0)
+if len(sys.argv) > 1: boom() if sys.argv[1] in ("boom", "after") else child(sys.argv[1])
 else:
-    for mode in ("all", "own", "all-noscripts"):
-        res = collections.Counter()
-        for i in range(12 if mode == "all" else 4):
-            p = subprocess.run([sys.executable, "crash_test.py", mode], capture_output=True, text=True, errors="replace", timeout=150)
-            code = p.returncode & 0xffffffff; res[hex(code)] += 1
-            t = open(f"c-{mode}.txt", errors="replace").read()
-            print(mode, i, "exit", hex(code), "lua errors", t.count("e24c4a02"), "access violation" in t, len(t), flush=True)
-            if i == 0 or code:
-                print("\n".join(p.stdout.splitlines()[:60])); print("...TAIL"); print(t[-700:], flush=True)
-        print("####", mode, dict(res), flush=True)
+    res = collections.Counter()
+    for i in range(25):
+        p = subprocess.run([sys.executable, "crash_test.py", "ice"], capture_output=True, text=True, errors="replace", timeout=150, env=dict(os.environ, PYTHONIOENCODING="utf-8"))
+        res[hex(p.returncode & 0xffffffff)] += 1
+        lg = open("icelogs/ice.log", encoding="utf-8", errors="replace").read()
+        print("ice", i, hex(p.returncode & 0xffffffff), "DONE" in lg + p.stdout, "seeks 0" in lg + p.stdout, "fullscreen 0" in lg + p.stdout, os.listdir("icelogs"), flush=True)
+        if i == 0: print(lg[-2500:].encode("ascii", "replace").decode())
+    print("#### ice", dict(res), flush=True)
+    for x in ("boom", "after"): print(x, hex(subprocess.run([sys.executable, "crash_test.py", x]).returncode & 0xffffffff)); time.sleep(6)
+    print("LOGTAIL", open("icelogs/ice.log", encoding="utf-8", errors="replace").read()[-1800:].encode("ascii", "replace").decode(), os.listdir("icelogs"))

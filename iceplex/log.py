@@ -113,7 +113,10 @@ _crash_fh = None
 
 def _native_crashes():
     """A crash below Python (mpv, Qt, a driver, or an abort()) kills Ice without a word in this log. So:
-    - faulthandler writes what every Python thread was doing at that moment into crash-<pid>.txt;
+    - faulthandler writes what the crashing thread was doing into crash-<pid>.txt. Only that thread: Windows also
+      reports errors that are caught and harmless, and listing every thread while the others keep running can
+      itself crash (Dec 27: "Go to live" closed Ice that way; reproduced on a test PC with build 80's settings);
+    - on the next start, Windows' own record of the crash (which part failed) is copied into this log;
     - the process's real stderr (where mpv / Qt / the C runtime print their last words before aborting) goes
       to the same file.
     A normal close deletes the file. On the next start, any file left behind (one per run, so a second Ice
@@ -122,6 +125,7 @@ def _native_crashes():
     import faulthandler
     import glob
     folder = os.path.dirname(log_file())
+    crashed = False
     try:
         for old in glob.glob(os.path.join(folder, "crash-*.txt")):
             try:
@@ -130,6 +134,7 @@ def _native_crashes():
                 os.remove(old)            # fails while that Ice is still running: then it isn't a crash
             except OSError:
                 continue
+            crashed = True
             if text.strip():
                 _log.error("Last run crashed below Python. What it left behind:\n" + text.rstrip())
             else:
@@ -137,7 +142,7 @@ def _native_crashes():
                            "Windows' Application log has the details)")
         _crash_path = os.path.join(folder, f"crash-{os.getpid()}.txt")
         _crash_fh = open(_crash_path, "w", encoding="utf-8")
-        faulthandler.enable(file=_crash_fh, all_threads=True)
+        faulthandler.enable(file=_crash_fh, all_threads=False)
         try:
             os.dup2(_crash_fh.fileno(), 2)              # C-level stderr
             if sys.platform == "win32":
@@ -148,6 +153,28 @@ def _native_crashes():
             _log.info(f"crash capture: stderr not redirected ({e})")
     except Exception as e:  # noqa: BLE001
         _log.info(f"crash capture off ({e})")
+    if crashed and sys.platform == "win32":
+        threading.Thread(target=_windows_record, daemon=True, name="crash-record").start()
+
+
+def _windows_record():
+    """Windows' Application log says which file failed and with what code: note its latest entry about Ice."""
+    import subprocess
+    try:
+        out = subprocess.run(
+            ["wevtutil", "qe", "Application", "/c:10", "/rd:true", "/f:text",
+             "/q:*[System[(EventID=1000) and TimeCreated[timediff(@SystemTime) <= 604800000]]]"],
+            capture_output=True, text=True, errors="replace", timeout=20, creationflags=0x08000000).stdout or ""
+        name = os.path.basename(sys.executable).lower()
+        for ev in out.split("Event[")[1:]:
+            if name in ev.lower():
+                keep = [ln.strip() for ln in ev.splitlines()
+                        if any(k in ln for k in ("Date:", "Faulting", "Exception code", "Fault offset"))]
+                _log.info("Windows' last crash record for Ice: " + " · ".join(keep))
+                return
+        _log.info("Windows has no crash record for Ice from the last 7 days")
+    except Exception as e:  # noqa: BLE001
+        _log.info(f"couldn't read Windows' crash records ({e})")
 
 
 _crash_path = ""
