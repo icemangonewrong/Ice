@@ -431,6 +431,48 @@ class Pill(QLabel):
         self.hide()
 
 
+class VolumeBar(QWidget):
+    """The small upright bar at the right edge for volume keys and the wheel, so the big bar can stay away."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.setFixedSize(48, 220)
+        self.level, self.muted = 100, False
+        self.timer = QTimer(self)
+        self.timer.setSingleShot(True)
+        self.timer.timeout.connect(self.hide)
+        self.hide()
+
+    def flash(self, level: int, muted: bool):
+        self.level, self.muted = level, muted
+        self.show()
+        self.raise_()
+        self.update()
+        self.timer.start(1200)
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(10, 10, 14, 217))
+        p.drawRoundedRect(self.rect(), 16, 16)
+        p.setPen(QColor("white"))
+        p.setFont(theme.font(10, QFont.DemiBold))
+        p.drawText(QRect(0, 8, self.width(), 22), Qt.AlignCenter, str(self.level))
+        x, top, h = self.width() // 2 - 4, 38, self.height() - 38 - 42
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(255, 255, 255, 64))
+        p.drawRoundedRect(QRect(x, top, 8, h), 4, 4)
+        fill = round(h * self.level / 100)
+        if fill > 0:
+            p.setBrush(QColor(255, 255, 255, 110) if self.muted else QColor(theme.ORANGE))
+            p.drawRoundedRect(QRect(x, top + h - fill, 8, fill), 4, 4)
+        off = self.muted or self.level == 0
+        theme.icon("mute" if off else "volume", "white", 20).paint(p, QRect(self.width() // 2 - 10, self.height() - 32, 20, 20))
+        p.end()
+
+
 def overlay_btn_style() -> str:
     return ("QPushButton { background: rgba(20,20,26,0.85); border: 1.5px solid rgba(255,255,255,0.8);"
             " border-radius: 8px; padding: 10px 22px; font-size: 11.5pt; font-weight: 700; color: white; }"
@@ -935,6 +977,11 @@ class PlayerPage(QWidget):
         self.toast_timer.setSingleShot(True)
         self.toast_timer.timeout.connect(self.toast.hide)
 
+        self.vol_bar = VolumeBar(self)
+        self.vol_bar.timer.timeout.connect(self._sync_ui)
+        self._quiet_until = 0.0      # a jump with the keys: no spinner before this
+        self._mouse_at = None        # where the mouse was when the controls went away
+
         self.error_box = QWidget(self)
         ev = QVBoxLayout(self.error_box)
         self.error_lbl = label("", wrap=True)
@@ -1090,7 +1137,7 @@ class PlayerPage(QWidget):
         if self.mode == "mini" or self.controls_shown:
             return True
         floating = [self.skip_btn, self.live_btn, self.up_next, self.spinner, self.status, self.signal_pill, self.toast,
-                    self.error_box, self.stats]
+                    self.error_box, self.stats, self.vol_bar]
         if getattr(self, "test_box", None) is not None:
             floating.append(self.test_box)
         return any(not w.isHidden() for w in floating)
@@ -1123,7 +1170,8 @@ class PlayerPage(QWidget):
                 self.change_volume(5 if what == "up" else -5)
             return
         if what == "move":
-            self.show_controls()
+            if self._mouse_moved():
+                self.show_controls()
         elif what == "click":
             self.show_controls()
             self.click_timer.start()
@@ -1254,7 +1302,7 @@ class PlayerPage(QWidget):
         self.title.setFont(theme.font(12 if mini else 13, QFont.Bold))
         if mini:
             for w in (self.close_btn, self.skip_btn, self.live_btn, self.up_next, self.status, self.signal_pill, self.toast,
-                      self.error_box):
+                      self.error_box, self.vol_bar):
                 w.hide()
             self.scrub.tip.hide()
             self.setStyleSheet("QWidget#Player { background: transparent; }")
@@ -1282,6 +1330,7 @@ class PlayerPage(QWidget):
         if self.mode == "mini":
             return
         w, h = self.width(), self.height()
+        self.vol_bar.move(w - self.vol_bar.width() - 28, max(0, (h - self.vol_bar.height()) // 2))
         above = h - BAR_H - 24 if self.controls_shown else h - 36
         self.skip_btn.adjustSize()
         self.skip_btn.move(w - self.skip_btn.width() - 28, above - self.skip_btn.height())
@@ -2799,7 +2848,8 @@ class PlayerPage(QWidget):
 
         buffering = (pfc or seeking or (not paused and idle and not eof) or self.reloading or t is None
                      or self.switching)
-        self.spinner.setVisible(buffering)
+        # A jump that lands at once shouldn't flash the spinner; one that has to load still shows it.
+        self.spinner.setVisible(buffering and now >= self._quiet_until)
         if buffering:
             self.spinner.raise_()
         self.buffering = buffering
@@ -2971,7 +3021,7 @@ class PlayerPage(QWidget):
             self.video.mpv.command("seek", f"{t:.3f}", "absolute+exact")
         except Exception as e:  # noqa: BLE001
             log.info(f"Live: seek failed ({e})")
-        self.show_controls()
+        self._jumped()
 
     def go_live(self):
         if not self.active or not self.live:
@@ -2999,7 +3049,7 @@ class PlayerPage(QWidget):
         except Exception:
             pass
         self.scrub.set_state(self.cur, self.buffered, self.dur)
-        self.show_controls()
+        self._jumped()
 
     def _dragging(self, on):
         self.dragging = on
@@ -3018,14 +3068,35 @@ class PlayerPage(QWidget):
 
     def change_volume(self, delta):
         self.vol.setValue(max(0, min(100, self.vol.value() + delta)))
-        self.show_controls()
+        self._show_volume()
+
+    def _show_volume(self):
+        """Volume changed with a key or the wheel: the small bar at the side, unless the big one is up anyway."""
+        if self.mode == "mini" or (self.controls_shown and self.vol.isVisible()):
+            self.show_controls()
+            return
+        self.vol_bar.flash(self.vol.value(), bool(self.video.mpv.mute))
+        self._place_floating()
+        self._sync_ui()
+
+    def _jumped(self):
+        """A jump: nothing appears on the picture, but controls that are already up stay a bit longer."""
+        self._quiet_until = time.monotonic() + 1.0
+        if self.controls_shown:
+            self.show_controls()
+
+    def _mouse_moved(self) -> bool:
+        """Really moved since the controls went away? Windows also reports a move when something appears under it."""
+        if self.controls_shown or self._mouse_at is None:
+            return True
+        return (QCursor.pos() - self._mouse_at).manhattanLength() >= 3
 
     def toggle_mute(self):
         m = self.video.mpv
         m.mute = not m.mute
         self.ctx.settings["muted"] = bool(m.mute)
         self._update_mute_icon()
-        self.show_controls()
+        self._show_volume()
 
     def _update_mute_icon(self):
         muted = bool(self.video.mpv.mute) or self.vol.value() == 0
@@ -3229,6 +3300,7 @@ class PlayerPage(QWidget):
             return
         self.hide_timer.stop()
         self.controls_shown = False
+        self._mouse_at = QCursor.pos()
         for w in self.controls:
             w.hide()
         self._hide_hint()
@@ -3314,7 +3386,8 @@ class PlayerPage(QWidget):
         if obj is self._vt:
             t = e.type()
             if t == QEvent.MouseMove:
-                self.show_controls()
+                if self._mouse_moved():
+                    self.show_controls()
             elif t == QEvent.MouseButtonPress and e.button() == Qt.LeftButton:
                 self.click_timer.start()
             elif t == QEvent.MouseButtonDblClick and e.button() == Qt.LeftButton:
@@ -3327,7 +3400,8 @@ class PlayerPage(QWidget):
         return super().eventFilter(obj, e)
 
     def mouseMoveEvent(self, e):
-        self.show_controls()
+        if self._mouse_moved():
+            self.show_controls()
 
     def keyPressEvent(self, e):
         k = e.key()
